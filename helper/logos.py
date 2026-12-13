@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -59,6 +58,7 @@ class LogoResolution:
         }
 
 
+@lru_cache(maxsize=8)
 def _locate_dir(relative: str) -> Path:
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
@@ -219,6 +219,10 @@ def resolve_brand(make: str, model: str) -> str | None:
     # 1. High-priority cross-brand / co-branded disambiguations
     if "PENTAX" in model_up or ("PENTAX" in make_up and "RICOH" not in make_up):
         return "pentax"
+    if "RICOH" in make_up or "ASAHI" in make_up:
+        # Some catalog readers strip the PENTAX prefix from the Model field.
+        if detect_release_year("pentax", model_up)[0] is not None:
+            return "pentax"
     if ("RICOH" in make_up or "RICOH" in model_up) and "THETA" in model_up:
         return "ricoh-theta"
     if "JK IMAGING" in make_up or "PIXPRO" in model_up:
@@ -231,14 +235,15 @@ def resolve_brand(make: str, model: str) -> str | None:
         return "om-system"
     if "OLYMPUS" in make_up:
         return "olympus"
-    if "KONICA MINOLTA" in combined:
+    if "KONICA MINOLTA" in combined or "KONICA-MINOLTA" in combined:
         return "konica-minolta"
     if "MINOLTA" in make_up:
         return "minolta"
-    if "SONY ERICSSON" in make_up:
+    if "SONYERICSSON" in _norm_compact(make_up):
         return "sony-ericsson"
     if "SONY" in make_up:
-        if re.search(r"\b(?:DSLR|SLT|NEX|ILCA|ILCE|ZV|ILME)-", model_up):
+        if ("SONY ALPHA" in make_up or "SONY-ALPHA" in make_up or "SONY Α" in make_up
+                or re.search(r"\b(?:DSLR|SLT|NEX|ILCA|ILCE|ZV|ILME)-", model_up)):
             return "sony-alpha"
         return "sony"
     if "PANASONIC" in make_up:
@@ -272,6 +277,9 @@ def resolve_brand(make: str, model: str) -> str | None:
         elif alias in make_up:
             return brand_id
 
+    if model_up in exact_models:
+        return exact_models[model_up][0]
+
     for alias, brand_id in alias_pairs:
         if len(alias) <= 4:
             if re.search(r"(?<![A-Z0-9])" + re.escape(alias) + r"(?![A-Z0-9])", model_up):
@@ -279,11 +287,11 @@ def resolve_brand(make: str, model: str) -> str | None:
         elif alias in model_up:
             return brand_id
 
-    # 3. Direct model lookup when Make is missing or unrecognizable
-    if model_up in exact_models:
-        return exact_models[model_up][0]
-
-    # 4. Fallback: match against known Samsung/Xiaomi/Nikon/Canon model prefixes
+    # 3. Match unlisted models with distinctive model prefixes.
+    if re.match(r"^(?:DSLR|SLT|NEX|ILCA|ILCE|ILME)-", model_up):
+        return "sony-alpha"
+    if re.match(r"^DMC-", model_up):
+        return "lumix"
     if re.match(r"^(?:SM-|GT-|SH[WV]-)", model_up):
         return "samsung"
     if re.match(r"^IPHONE\b|^IPAD\b", model_up):
@@ -347,12 +355,16 @@ def _algorithmic_year(brand_id: str, model_up: str) -> tuple[int | None, str | N
 
 def detect_release_year(brand_id: str, model: str) -> tuple[int | None, str, str | None]:
     """Return (release_year, year_source, era_override) without using capture date."""
-    _, exact_models, compact_models, _ = _load_db()
+    brands, exact_models, compact_models, _ = _load_db()
     model_up = _norm_space(model)
     if not model_up:
         return None, "unknown_latest_fallback", None
 
     candidates = [model_up]
+    if brand_id in brands:
+        prefix = _norm_space(brands[brand_id].name) + " "
+        if not model_up.startswith(prefix):
+            candidates.append(prefix + model_up)
     for prefix in ("CANON ", "NIKON ", "PENTAX ", "SIGMA ", "LEICA ", "RICOH ", "KODAK ", "HUAWEI ", "FUJIFILM ", "OLYMPUS "):
         if model_up.startswith(prefix):
             candidates.append(model_up[len(prefix):].strip())
@@ -417,7 +429,7 @@ def resolve_logo(
     assets_dir = _locate_dir("assets/logos")
 
     if logo_mode == "text_only":
-        b_id = (manual_brand.lower().strip() if manual_brand and manual_brand.lower().strip() in brands else None) or resolve_brand(make, model) or ""
+        b_id = resolve_brand(make, model) or ""
         b_name = brands[b_id].name if b_id in brands else make.strip()
         return LogoResolution(b_id, b_name, "", "", "", None, "text_only", "text_fallback", None, None)
 
@@ -425,7 +437,9 @@ def resolve_logo(
     if logo_mode in ("manual", "manual_era") and manual_brand:
         brand_id = manual_brand.lower().strip()
         if brand_id not in brands:
-            brand_id = resolve_brand(manual_brand, model)
+            brand_id = resolve_brand(manual_brand, "")
+        if not brand_id:
+            raise ValueError("Unknown manual logo brand")
     if not brand_id:
         brand_id = resolve_brand(make, model)
 
@@ -443,6 +457,8 @@ def resolve_logo(
         user_path = user_logos_norm.get("sony")
 
     if logo_mode in ("manual", "manual_era") and manual_era and manual_era not in ("auto", "latest"):
+        if not any(era.id == manual_era for era in brand.eras):
+            raise ValueError("Selected logo era does not belong to this brand")
         chosen = _pick_era(brand, None, manual_era)
         year, year_source = None, "manual_era"
     elif logo_mode == "auto_latest" or (logo_mode in ("manual", "manual_era") and manual_era == "latest"):
@@ -499,32 +515,39 @@ def _transform_svg_colors(
         badge_fg = contrast
         badge_dark = contrast
         kodak_k = contrast
-        # Map distinct explicit hex brand colors to graded ink tones so multi-stripe marks stay legible
-        seen_hex: dict[str, str] = {}
-        opacities = ("1.0", "0.78", "0.60", "0.45", "0.88", "0.68")
+        # Use opaque tints. Lower opacity stacks over earlier stripes, and an
+        # opacity attribute on a gradient stop cannot preserve its luminance.
+        seen_hex: dict[str, float] = {}
+        tints = (1.0, 0.75, 0.53, 0.88, 0.64, 0.42)
+        gradient = "Gradient" in svg_text
 
-        def mono_resolve(raw_val: str) -> tuple[str, str | None]:
+        def mono_resolve(raw_val: str) -> str:
             val = _expand_hex(raw_val)
-            if val == "#FFFFFF":
-                return contrast, None
+            if len(val) != 7 or (val == "#FFFFFF" and not (is_badge and gradient)):
+                return contrast
             if is_badge and val in ("#000000", "#141414", "#111111", "#231F20", "#1D1D1B"):
-                return contrast, None
-            if val not in seen_hex:
-                seen_hex[val] = opacities[len(seen_hex) % len(opacities)]
-            op = seen_hex[val]
-            return ink, (op if op != "1.0" else None)
+                return contrast
+            if gradient:
+                r, g, b = (int(val[i:i + 2], 16) for i in (1, 3, 5))
+                amount = 1 - (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+                if is_badge:
+                    # Keep the light rays visible while preserving the negative
+                    # lettering on a bright yellow badge in both polarities.
+                    amount = min(1.0, 0.55 + 3 * amount)
+            else:
+                amount = seen_hex.setdefault(val, tints[len(seen_hex) % len(tints)])
+            return "#" + "".join(
+                f"{round(amount * int(ink[i:i+2], 16) + (1-amount) * int(bg[i:i+2], 16)):02x}"
+                for i in (1, 3, 5)
+            )
 
         def mono_attr_sub(match: re.Match[str]) -> str:
             attr, val = match.group(1), match.group(3)
-            col, op = mono_resolve(val)
-            op_attr = f' {attr}-opacity="{op}"' if op and attr.lower() in ("fill", "stroke") else ""
-            return f'{attr}="{col}"{op_attr}'
+            return f'{attr}="{mono_resolve(val)}"'
 
         def mono_css_sub(match: re.Match[str]) -> str:
             attr, val = match.group(1), match.group(2)
-            col, op = mono_resolve(val)
-            op_css = f';{attr}-opacity:{op}' if op and attr.lower() in ("fill", "stroke") else ""
-            return f'{attr}:{col}{op_css}'
+            return f'{attr}:{mono_resolve(val)}'
 
         transformed = re.sub(
             r'\b(fill|stroke|stop-color)\s*=\s*(["\'])(#[0-9a-fA-F]{3,6})\2',

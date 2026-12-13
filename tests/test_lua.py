@@ -83,6 +83,11 @@ local catalog = {
 local sdk = {
     LrApplication = {activeCatalog=function() return catalog end},
     LrBinding = {makePropertyTable=function() return {} end},
+    LrDate = {timeToUserFormat=function(timestamp, fmt, gmt)
+        assert(fmt == '%Y-%m-%d %H:%M:%S' and not gmt)
+        assert(timestamp == RAW_TIMESTAMP and not DATE_FAILURE)
+        return '2024-04-08 12:31:11'
+    end},
     LrDialogs = {
         message=function(title,text) messages[#messages+1] = text end,
         presentModalDialog=function(args) DIALOG=args end,
@@ -151,6 +156,7 @@ class LuaTests(unittest.TestCase):
         self.inspects = []
         self.fail_helper = False
         self.cancel_after_call = False
+        self.detected_year = 2013
         self.lua = LuaRuntime(unpack_returned_tuples=True)
         g = self.lua.globals()
         for key, value in {
@@ -207,7 +213,7 @@ class LuaTests(unittest.TestCase):
                     "brand_id": "sony-alpha", "brand_name": "Sony α", "era_id": "2006",
                     "era_label": "2006-Present (SONY + Alpha)",
                     "era_label_ko": "2006-현재 (SONY + α 심볼)",
-                    "detected_year": 2013, "year_source": "database", "logo_source": "builtin_svg",
+                    "detected_year": self.detected_year, "year_source": "database", "logo_source": "builtin_svg",
                 },
                 "warnings": [],
             }
@@ -221,14 +227,20 @@ class LuaTests(unittest.TestCase):
             result = {"schema_version": 1, "ok": False, "error": "Test metadata failure", "warnings": []}
             status = 1
         else:
-            Path(job["output_path"]).write_bytes(b"final image")
+            requested = output = Path(job["output_path"])
+            if job["collision_mode"] == "rename":
+                n = 0
+                while output.exists():
+                    n += 1
+                    output = requested.with_name(f"{requested.stem}_{n}{requested.suffix}")
+            output.write_bytes(b"final image")
             result = {
-                "schema_version": 1, "ok": True, "output_path": job["output_path"],
+                "schema_version": 1, "ok": True, "output_path": output.as_posix(),
                 "width": 1000, "height": 800, "warnings": [],
                 "brand_info": {
                     "brand_id": "sony-alpha", "brand_name": "Sony α", "era_id": "2006",
                     "era_label": "2006-Present", "era_label_ko": "2006-현재",
-                    "detected_year": 2013, "year_source": "database", "logo_source": "builtin_svg",
+                    "detected_year": self.detected_year, "year_source": "database", "logo_source": "builtin_svg",
                 },
             }
             status = 0
@@ -410,7 +422,8 @@ class LuaTests(unittest.TestCase):
                 end}
             e.processRenderedPhotos(c, ec)
             assert(#CONFIRM_CALLS == 1)
-            assert(#REIMPORTED == 1 and REIMPORTED[1].stack == true and REIMPORTED[1].pos == 'below')
+            -- Lightroom ignores stale stack preferences when exporting to a different folder.
+            assert(#REIMPORTED == 1 and REIMPORTED[1].stack == false)
             assert(#REVEALED_PATHS == 1 and REVEALED_PATHS[1]:match('RENAMED%.JPG$'))
 
             -- Protect original source photo against overwrite
@@ -420,6 +433,178 @@ class LuaTests(unittest.TestCase):
         ''')
         self.assertEqual(self.jobs[0]["collision_mode"], "overwrite")
         self.assertTrue(self.jobs[0]["output_path"].endswith("RENAMED.JPG"))
+
+    def test_reimport_stacks_only_in_original_folder_without_subfolder(self):
+        self.lua.execute('''
+            local f=require('Frame'); local c=CONTEXT()
+            for _,sub in ipairs({false,true}) do
+                local p=SETTINGS()
+                p.LR_export_destinationType='sourceFolder'
+                p.LR_export_useSubfolder=sub; p.LR_export_destinationPathSuffix='smaller'
+                p.LR_reimportExportedPhoto=true; p.LR_reimport_stackWithOriginal=true
+                p.LR_reimport_stackWithOriginal_position='above'; f.renderSettings(p)
+                f.exportRendition(p, {photo=PHOTO}, INPUT_PATH, f.temporary(c), {})
+            end
+            assert(#REIMPORTED==2 and REIMPORTED[1].stack and REIMPORTED[1].pos=='above')
+            assert(not REIMPORTED[2].stack)
+            c:cleanup()
+        ''')
+
+    def test_ask_requires_a_choice_for_each_conflicting_file(self):
+        first, second = self.output / "one.jpg", self.output / "two.jpg"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        for target in (first, second):
+            shutil.copyfile(self.input, self.directory / (target.stem + ".tif"))
+        self.lua.execute('''
+            local f=require('Frame'); local c=CONTEXT(); local p=SETTINGS()
+            p.LR_collisionHandling='ask'; local session={}
+            NEXT_CONFIRM='other'
+            f.exportRendition(p, {photo=PHOTO}, TEST_PATH..'/one.tif', f.temporary(c), session)
+            NEXT_CONFIRM='cancel'
+            local result,status=f.exportRendition(p, {photo=PHOTO}, TEST_PATH..'/two.tif', f.temporary(c), session)
+            assert(not result and status=='skipped')
+            assert(#CONFIRM_CALLS==2 and CONFIRM_CALLS[2].msg:find('two.jpg',1,true))
+            c:cleanup()
+        ''')
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(first.read_bytes(), b"final image")
+        self.assertEqual(second.read_bytes(), b"second")
+
+    def test_protect_sources_and_offline_previews_even_with_overwrite(self):
+        self.source = self.directory / "original.jpg"
+        self.source.write_bytes(b"original")
+        other = self.output / "RENAMED.jpg"
+        other.write_bytes(b"another selected source")
+        self.lua.globals().SOURCE_PATH = self.source.as_posix()
+        self.lua.execute('''
+            local f=require('Frame'); local c=CONTEXT(); local p=SETTINGS()
+            p.LR_collisionHandling='overwrite'
+            local other=OUTPUT_PATH..'/RENAMED.jpg'
+            local second={getRawMetadata=function(_,key) if key=='path' then return other end end}
+            local function photos()
+                local i=0; local batch={PHOTO,second}
+                return function() i=i+1; return batch[i] end
+            end
+            local session={sources=f.batchSources({photosToExport=photos})}
+            f.exportRendition(p, {photo=PHOTO}, INPUT_PATH, f.temporary(c), session)
+            f.run(p,PHOTO,INPUT_PATH,f.temporary(c),false,SOURCE_PATH,'overwrite')
+            for _,path in ipairs({'',TEST_PATH..'/offline.cr3'}) do
+                local offline={getRawMetadata=function(_,k) if k=='path' then return path end end}
+                f.run(p,offline,INPUT_PATH,f.temporary(c),false,other,'overwrite')
+                assert(f.resolveCollision({LR_collisionHandling='overwrite'},other,path,{})=='rename')
+                NEXT_CONFIRM='other'
+                assert(f.resolveCollision({LR_collisionHandling='ask'},other,path,{})=='rename')
+                assert(CONFIRM_CALLS[#CONFIRM_CALLS].other==nil)
+            end
+            c:cleanup()
+        ''')
+        self.assertEqual([job["collision_mode"] for job in self.jobs], ["rename"] * 4)
+        self.assertEqual(self.jobs[1]["source_path"], self.source.as_posix())
+        for job in self.jobs[2:]:
+            self.assertNotIn("source_path", job)
+        self.assertEqual(self.source.read_bytes(), b"original")
+        self.assertEqual(other.read_bytes(), b"another selected source")
+
+    def test_unexpected_original_rendition_is_never_framed_or_deleted(self):
+        self.lua.execute('''
+            local e=require('Export'); local c=CONTEXT(); local failures={}
+            local rendition={photo=PHOTO,waitForRender=function() return true,SOURCE_PATH end,
+                uploadFailed=function(_,msg) failures[#failures+1]=msg end}
+            local ec={propertyTable=SETTINGS(),configureProgress=function() return RENDER_PROGRESS end,
+                exportSession={countRenditions=function() return 1 end,
+                    photosToExport=function() return coroutine.wrap(function() coroutine.yield(PHOTO) end) end},
+                renditions=function() return ipairs({rendition}) end}
+            e.processRenderedPhotos(c,ec)
+            assert(#failures==1 and PROGRESS.finished)
+            c:cleanup()
+        ''')
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.source.read_bytes(), b"source remains untouched")
+
+    def test_localized_catalog_dates_preserve_time_and_have_a_safe_fallback(self):
+        self.lua.execute('''
+            local f=require('Frame')
+            RAW_TIMESTAMP=734239871.525 -- 2024-04-08T12:31:11.525+09:00, Lightroom epoch
+            for _,localized in ipairs({'2024-04-08 오후 12:31:11.525','04/08/2024 12:31:11 PM'}) do
+                local photo={
+                    getRawMetadata=function(_,key) if key=='dateTimeOriginal' then return RAW_TIMESTAMP end end,
+                    getFormattedMetadata=function(_,key) if key=='dateTimeOriginal' then return localized end end}
+                DATE_FAILURE=false
+                assert(f.displayMetadata(photo).date=='2024-04-08 12:31:11')
+                DATE_FAILURE=true
+                assert(f.displayMetadata(photo).date==localized)
+            end
+            assert(f.displayMetadata(PHOTO).date=='2024/04/08 12:31:11')
+        ''')
+
+    def test_unknown_year_and_stale_manual_choice_in_inspection_and_preview(self):
+        self.detected_year = None
+        self.lua.execute('''
+            local f=require('Frame'); local p=SETTINGS(); f.initialize(p)
+            p.ef_logoMode='auto_latest'; p.ef_manualBrand='canon'; p.ef_manualEra='1935'
+            f.inspectBrand(p,PHOTO)
+            assert(p.ef_detectedBrandSummary=='Sony α · 2006-Present (SONY + Alpha) [builtin_svg]')
+            f.preview(p)
+            assert(not DIALOG.contents[2].title:find('table:'))
+            assert(p.ef_detectedBrandSummary=='Sony α · 2006-Present [builtin_svg]')
+            p.ef_logoMode='text_only'; f.inspectBrand(p,PHOTO)
+            p.ef_logoMode='manual_era'; f.inspectBrand(p,PHOTO)
+        ''')
+        for job in (self.inspects[0], self.inspects[1], self.jobs[0]):
+            self.assertEqual((job["manual_brand"], job["manual_era"]), ("", ""))
+        self.assertEqual((self.inspects[2]["manual_brand"], self.inspects[2]["manual_era"]), ("canon", "1935"))
+
+    def test_manufacturer_and_era_controls(self):
+        self.lua.execute('''
+            local f=require('Frame'); local p=SETTINGS()
+            p.ef_logoMode='manual_era'
+            local count=0
+            assert(#f.brands()==61)
+            for _,brand in ipairs(f.brands()) do
+                p.ef_manualBrand=brand.id
+                local choices=f.eraItemsForBrand(brand.id,p)
+                assert(#choices==#brand.eras+2 and choices[1].value=='' and choices[2].value=='latest')
+                for i,era in ipairs(brand.eras) do
+                    p.ef_manualEra=choices[i+2].value
+                    assert(p.ef_manualEra==era.id and not f.validate(p))
+                    count=count+1
+                end
+            end
+            assert(count==93)
+            p.ef_manualBrand='nikon';p.ef_manualEra='1956';assert(f.validate(p))
+            p.ef_manualEra='latest';assert(not f.validate(p))
+            p.ef_dateNotation='bad';assert(f.validate(p))
+            p.ef_dateNotation='none';p.ef_aspectRatio='bad';assert(f.validate(p))
+        ''')
+
+    def test_layout_settings_reach_the_helper_and_validate_presets(self):
+        self.lua.execute('''
+            local f=require('Frame'); local c=CONTEXT()
+            local p=SETTINGS(); local dir=f.temporary(c)
+            p.ef_theme='custom_two_line'
+            f.run(p,PHOTO,INPUT_PATH,dir,false)
+            p.ef_placement='outside'; p.ef_marginLeft='19'; p.ef_marginBottom='0'
+            p.ef_extraLogos=true; p.ef_hideTipText=true; p.ef_themeFonts=false
+            p.ef_template5='© {artist}'
+            f.run(p,PHOTO,INPUT_PATH,dir,false)
+            p.ef_template5='{invalid}'; assert(f.validate(p)); p.ef_template5=''
+            p.ef_marginRight='1537'; assert(f.validate(p)); p.ef_marginRight='wrong'; assert(f.validate(p))
+            p.ef_layoutMode='manual'; p.ef_placement='theme'; p.ef_paddingInside=true
+            assert(not f.validate(p)); f.run(p,PHOTO,INPUT_PATH,dir,false)
+            p.ef_logoMode='nonexistent'; assert(f.validate(p))
+            c:cleanup()
+        ''')
+        default, outside, manual = self.jobs
+        self.assertEqual(default["layout_mode"], "reference")
+        self.assertTrue(default["padding_inside"] and default["theme_fonts"])
+        self.assertFalse(default["extra_logos"] or default["hide_tip_text"])
+        self.assertFalse(outside["padding_inside"] or outside["theme_fonts"])
+        self.assertTrue(outside["extra_logos"] and outside["hide_tip_text"])
+        self.assertEqual(outside["poster_caption"], "© {artist}")
+        self.assertEqual(outside["margins"], {"left": 19, "bottom": 0})
+        self.assertEqual(manual["margins"], {})
+        self.assertTrue(manual["padding_inside"])
 
     def test_job_uses_rendered_basename_and_catalog_visible_fields(self):
         self.lua.execute('''

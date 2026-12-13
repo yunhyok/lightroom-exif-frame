@@ -157,54 +157,71 @@ def read_display_metadata(source: pathlib.Path, exiftool: pathlib.Path) -> dict[
 
 
 def _regions(tags: dict[str, Any], width: int, height: int, body_width: int,
-             body_height: int, offset_x: int, offset_y: int) -> tuple[dict[str, Any], list[str]]:
+             body_height: int, offset_x: int, offset_y: int, *,
+             crop_box: tuple[int, int, int, int] | None = None) -> tuple[dict[str, Any], list[str]]:
+    """Intersect source rectangles with the crop before adding frame offsets."""
+    left, top, crop_w, crop_h = crop_box if crop_box is not None else (0, 0, body_width, body_height)
+    if (not all(type(n) is int for n in (left, top, crop_w, crop_h))
+            or min(left, top, offset_x, offset_y) < 0 or min(crop_w, crop_h) <= 0
+            or left + crop_w > body_width or top + crop_h > body_height
+            or offset_x + crop_w > width or offset_y + crop_h > height):
+        raise ValueError("Crop must fit the input TIFF and the visible body must fit the output")
+
+    def transform(x: float, y: float, w: float, h: float, *, centered: bool) -> tuple[float, ...] | None:
+        # MWG specifies a center point, Microsoft Photo an upper-left corner.
+        if not (0 <= x <= 1 and 0 <= y <= 1 and 0 < w <= 1 and 0 < h <= 1):
+            raise ValueError("Invalid region rectangle")
+        x, y, w, h = x * body_width, y * body_height, w * body_width, h * body_height
+        if centered:
+            x -= w / 2
+            y -= h / 2
+        x0, y0 = max(left, x), max(top, y)
+        x1, y1 = min(left + crop_w, x + w), min(top + crop_h, y + h)
+        # Decimal coordinates can leave a rounding residue at a shared edge.
+        if x1 - x0 <= 1e-9 or y1 - y0 <= 1e-9:
+            return None
+        x = (x0 + x1) / 2 if centered else x0
+        y = (y0 + y1) / 2 if centered else y0
+        return ((offset_x + x - left) / width, (offset_y + y - top) / height,
+                (x1 - x0) / width, (y1 - y0) / height)
+
     changed: dict[str, Any] = {}
     warnings: list[str] = []
     for key, value in tags.items():
         is_mwg = key.endswith("mwg-rs:RegionInfo")
         is_microsoft = key.endswith("MP:RegionInfoMP")
-        if not (is_mwg or is_microsoft) or not isinstance(value, dict):
+        if not (is_mwg or is_microsoft):
             continue
-        mapped = json.loads(json.dumps(value))
-        if is_mwg:
-            dims = mapped.get("AppliedToDimensions")
-            regions = mapped.get("RegionList")
-            if not isinstance(dims, dict) or not isinstance(regions, list):
-                warnings.append(f"Unsupported spatial metadata omitted: {key}")
-                continue
+        list_key = "RegionList" if is_mwg else "Regions"
+        regions = value.get(list_key) if isinstance(value, dict) else None
+        if not isinstance(regions, list) or (is_mwg and not isinstance(value.get("AppliedToDimensions"), dict)):
+            warnings.append(f"Unsupported spatial metadata omitted: {key}")
+            continue
+        kept = []
+        try:
             for region in regions:
-                area = region.get("Area") if isinstance(region, dict) else None
-                if (not isinstance(area, dict) or area.get("Unit") != "normalized"
-                        or not all(isinstance(area.get(k), (int, float)) for k in ("X", "Y", "W", "H"))):
-                    warnings.append(f"Unsupported spatial metadata omitted: {key}")
-                    break
-                area["X"] = (offset_x + area["X"] * body_width) / width
-                area["Y"] = (offset_y + area["Y"] * body_height) / height
-                area["W"] = area["W"] * body_width / width
-                area["H"] = area["H"] * body_height / height
-            else:
-                dims["W"], dims["H"], dims["Unit"] = width, height, "pixel"
-                changed[key] = mapped
-        elif is_microsoft:
-            regions = mapped.get("Regions")
-            if not isinstance(regions, list):
-                warnings.append(f"Unsupported spatial metadata omitted: {key}")
-                continue
-            for region in regions:
-                rect = region.get("Rectangle") if isinstance(region, dict) else None
-                try:
-                    x, y, w, h = (float(part) for part in rect.split(","))
-                except (AttributeError, ValueError):
-                    warnings.append(f"Unsupported spatial metadata omitted: {key}")
-                    break
-                region["Rectangle"] = ",".join(map(str, (
-                    (offset_x + x * body_width) / width,
-                    (offset_y + y * body_height) / height,
-                    w * body_width / width,
-                    h * body_height / height,
-                )))
-            else:
-                changed[key] = mapped
+                if is_mwg:
+                    area = region["Area"]
+                    fields = ("X", "Y", "W", "H")
+                    if area["Unit"] != "normalized" or not all(type(area[k]) in (int, float) for k in fields):
+                        raise ValueError("Expected normalized MWG coordinates")
+                    rect = transform(*(area[k] for k in fields), centered=True)
+                    if rect is not None:
+                        kept.append({**region, "Area": {**area, **dict(zip(fields, rect))}})
+                else:
+                    x, y, w, h = map(float, region["Rectangle"].split(","))
+                    rect = transform(x, y, w, h, centered=False)
+                    if rect is not None:
+                        kept.append({**region, "Rectangle": ",".join(map(str, rect))})
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            warnings.append(f"Unsupported spatial metadata omitted: {key}")
+            continue
+        if kept:
+            changed[key] = {**value, list_key: kept}
+            if is_mwg:
+                changed[key]["AppliedToDimensions"] = {
+                    **value["AppliedToDimensions"], "W": width, "H": height, "Unit": "pixel",
+                }
     return changed, warnings
 
 
@@ -293,7 +310,8 @@ def _warn_unmapped_iptc(args_file: pathlib.Path, tags: dict[str, Any]) -> list[s
 def _copy_metadata(source: pathlib.Path, copy_source: pathlib.Path, destination: pathlib.Path, *,
                    exiftool: pathlib.Path, format: str, width: int, height: int,
                    body_width: int, body_height: int, offset_x: int, offset_y: int,
-                   copy_cwd: pathlib.Path | None = None, remove_person_info: bool = False) -> list[str]:
+                   copy_cwd: pathlib.Path | None = None, remove_person_info: bool = False,
+                   crop_box: tuple[int, int, int, int] | None = None) -> list[str]:
     """Copy Lightroom-filtered metadata while keeping renderer pixels and ICC intact."""
     source, destination, exiftool = map(pathlib.Path, (source, destination, exiftool))
     if format not in {"jpg", "png", "webp"}:
@@ -305,7 +323,8 @@ def _copy_metadata(source: pathlib.Path, copy_source: pathlib.Path, destination:
     if remove_person_info:
         structures, warnings = {}, []
     else:
-        structures, warnings = _regions(tags, width, height, body_width, body_height, offset_x, offset_y)
+        structures, warnings = _regions(tags, width, height, body_width, body_height, offset_x, offset_y,
+                                       crop_box=crop_box)
     spatial = [key for key in tags if "Region" in key or key.endswith(":SubjectArea")]
     person_info = [key for key in tags if key.startswith("XMP-iptcExt:PersonInImage")]
     supported = set(structures)
@@ -343,7 +362,9 @@ def _copy_metadata(source: pathlib.Path, copy_source: pathlib.Path, destination:
         copy_source = copy_source.absolute()
     _run(exiftool, "-tagsFromFile", str(copy_source), *copy_groups, *excludes, *charset_args,
          "-overwrite_original", str(destination))
-    cleanup = [f"-{key}=" for key in spatial if key not in supported]
+    # Copying the XMP packet can carry the original lists even when excluded.
+    # Clear them before writing the visible subset, including an empty subset.
+    cleanup = [f"-{key}=" for key in spatial]
     if remove_person_info:
         cleanup.extend(f"-{key}=" for key in person_info)
     cleanup.extend(("-XMP-xmp:Thumbnails=", "-XMP-xmp:ThumbnailImage="))
@@ -365,13 +386,19 @@ def _copy_metadata(source: pathlib.Path, copy_source: pathlib.Path, destination:
 
 def copy_metadata(source: pathlib.Path, destination: pathlib.Path, *, exiftool: pathlib.Path,
                   format: str, width: int, height: int, body_width: int, body_height: int,
-                  offset_x: int, offset_y: int, remove_person_info: bool = False) -> list[str]:
+                  offset_x: int, offset_y: int, remove_person_info: bool = False,
+                  crop_box: tuple[int, int, int, int] | None = None) -> list[str]:
+    """Map regions from the full TIFF through an optional (left, top, width, height) crop.
+
+    Offsets locate the visible rectangle's upper-left corner in the output.
+    """
     source, destination, exiftool = (pathlib.Path(source).resolve(), pathlib.Path(destination).resolve(),
                                      pathlib.Path(exiftool).resolve())
     if "%" not in str(source):
         return _copy_metadata(source, source, destination, exiftool=exiftool, format=format, width=width,
                               height=height, body_width=body_width, body_height=body_height,
-                              offset_x=offset_x, offset_y=offset_y, remove_person_info=remove_person_info)
+                              offset_x=offset_x, offset_y=offset_y, remove_person_info=remove_person_info,
+                              crop_box=crop_box)
     def short_path(path: pathlib.Path) -> pathlib.Path | None:
         if os.name != "nt":
             return None
@@ -413,6 +440,6 @@ def copy_metadata(source: pathlib.Path, destination: pathlib.Path, *, exiftool: 
         return _copy_metadata(source, copy_source, destination, exiftool=exiftool, format=format, width=width,
                               height=height, body_width=body_width, body_height=body_height,
                               offset_x=offset_x, offset_y=offset_y,
-                              remove_person_info=remove_person_info)
+                              remove_person_info=remove_person_info, crop_box=crop_box)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

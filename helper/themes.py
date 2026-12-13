@@ -1,12 +1,13 @@
 """16 EXIF frame themes, aspect-ratio canvas layout, and ImageMagick layer composer."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
-import re
 from typing import Any, Callable
 
+from PIL import Image
+
 import logos
+from lettering import Run, text_image
 
 THEMES = {
     "strap",
@@ -49,16 +50,18 @@ def resolve_theme_colors(job: dict[str, Any]) -> tuple[str, str, str, bool]:
         return "#171717", "#f4f4f4", "#bbbbbb", True
     if app == "auto":
         if theme == "monitor":
-            return "#0a0a0a", "#f4f4f4", "#a8a8a8", True
+            return "#000000", "#ffffff", "#a8a8a8", True
         if theme == "lightroom":
-            return "#1f1f1f", "#f2f2f2", "#b0b0b0", True
+            return "#1f1f1f", "#ffffff", "#b0b0b0", True
         if theme == "cinemascope":
             return "#000000", "#f2f2f2", "#999999", True
         if theme == "film":
             return "#000000", "#FFA500", "#FFD080", True
         if theme in ("poster", "tip"):
             return "#000000", "#ffffff", "#d8d8d8", True
-        return "#ffffff", "#161616", "#555555", False
+        if theme == "simple":
+            return "#ffffff", "#000000", "#999999", False
+        return "#ffffff", "#000000", "#4f4f4f", False
 
     # Explicit "light" (preserves exact v0.1.0 color defaults)
     if theme == "cinemascope":
@@ -66,90 +69,98 @@ def resolve_theme_colors(job: dict[str, Any]) -> tuple[str, str, str, bool]:
     return "#ffffff", "#161616", "#555555", False
 
 
-def _alpha_hex(color: str, alpha: float) -> str:
-    if alpha >= 0.999:
-        return color
-    a = max(0, min(255, round(alpha * 255)))
-    return f"{color}{a:02x}"
+# Measured on the public EXIF Frame 0.4.102 Beta export, in 4096-wide canvas units.
+# Margins include the footer. Scale the frame around Lightroom's untouched body,
+# instead of resizing the TIFF to fit into a fixed output width.
+MARGINS = {  # left, top, right, bottom
+    "just_frame": (100, 100, 100, 100),
+    "simple": (100, 100, 100, 400),
+    "strap": (0, 0, 0, 300),
+    "one_line": (100, 100, 100, 250),
+    "two_line": (100, 100, 100, 350),
+    "custom_one_line": (100, 100, 100, 250),
+    "custom_two_line": (100, 100, 100, 350),
+    "shot_on_one_line": (0, 0, 0, 200),
+    "shot_on_two_line": (50, 200, 50, 300),
+    "monitor": (0, 0, 0, 100),
+    "lightroom": (50, 50, 50, 150),
+    "film": (0, 0, 0, 0),
+}
+INSIDE_THEMES = {"simple", "one_line", "two_line", "custom_one_line", "custom_two_line",
+                 "shot_on_two_line", "monitor"}
 
 
 def prepare_body_transform(
-    body_w: int,
-    body_h: int,
-    aspect_ratio: str,
-    no_crop: bool,
-    theme: str,
-) -> tuple[int, int, str | None, bool]:
-    """Return (effective_body_w, effective_body_h, crop_spec, pad_to_ratio)."""
+    body_w: int, body_h: int, aspect_ratio: str, no_crop: bool, theme: str,
+) -> tuple[int, int, tuple[int, int, int, int] | None, bool]:
+    """Effective size, source-pixel crop (left, top, width, height), pad flag."""
     if theme == "cinemascope":
-        target_ratio = 2.35
-        current = body_w / body_h
-        if current >= target_ratio:
-            return body_w, max(1, round(body_w / target_ratio)), None, False
-        eff_h = max(1, round(body_w / target_ratio))
-        off_y = max(0, (body_h - eff_h) // 2)
-        return body_w, eff_h, f"{body_w}x{eff_h}+0+{off_y}", False
-
-    if aspect_ratio == "free":
+        target = 2.35
+    elif aspect_ratio == "free":
         return body_w, body_h, None, False
+    else:
+        rw, rh = map(int, aspect_ratio.split(":"))
+        target = rw / rh
 
-    rw, rh = map(int, aspect_ratio.split(":"))
-    target = rw / rh
-    current = body_w / body_h
-    if abs(current - target) < 1e-4:
-        return body_w, body_h, None, False
-
-    if no_crop:
-        if current > target:
-            eff_w = body_w
-            eff_h = max(1, round(body_w / target))
+    # CinemaScope uses the integral pixels inside its 2.35:1 crop.
+    if theme == "cinemascope" and not no_crop:
+        if body_w * 20 > body_h * 47:
+            eff_w, eff_h = max(1, body_h * 47 // 20), body_h
         else:
-            eff_h = body_h
-            eff_w = max(1, round(body_h * target))
+            eff_w, eff_h = body_w, max(1, body_w * 20 // 47)
+    elif (body_w / body_h > target) == no_crop:
+        eff_w, eff_h = body_w, max(1, round(body_w / target))
+    else:
+        eff_w, eff_h = max(1, round(body_h * target)), body_h
+    if (eff_w, eff_h) == (body_w, body_h):
+        return body_w, body_h, None, False
+    if no_crop:
         return eff_w, eff_h, None, True
-
-    if current > target:
-        eff_w = max(1, round(body_h * target))
-        eff_h = body_h
-        off_x = max(0, (body_w - eff_w) // 2)
-        return eff_w, eff_h, f"{eff_w}x{eff_h}+{off_x}+0", False
-    eff_w = body_w
-    eff_h = max(1, round(body_w / target))
-    off_y = max(0, (body_h - eff_h) // 2)
-    return eff_w, eff_h, f"{eff_w}x{eff_h}+0+{off_y}", False
+    box = ((body_w - eff_w) // 2, (body_h - eff_h) // 2, eff_w, eff_h)
+    return eff_w, eff_h, box, False
 
 
 def compute_canvas_geometry(
-    job: dict[str, Any],
-    eff_w: int,
-    eff_h: int,
+    job: dict[str, Any], eff_w: int, eff_h: int,
 ) -> tuple[int, int, int, int, int, int]:
-    """Return (canvas_w, canvas_h, offset_x, offset_y, band, padding)."""
+    """Canvas dimensions, body position, footer height and horizontal text inset."""
     theme = job["theme"]
     if theme == "none":
         return eff_w, eff_h, 0, 0, 0, 0
     if theme == "cinemascope":
-        canvas_h = max(eff_h + 2, round(eff_h * 1.311875))
-        bar = (canvas_h - eff_h) // 2
-        return eff_w, canvas_h, 0, bar, bar, 0
+        bar = max(1, round(eff_w * 272 / 4096))
+        return eff_w, eff_h + 2 * bar, 0, bar, bar, 0
 
+    inside = job["padding_inside"] and theme in INSIDE_THEMES
     band = max(1, round(eff_w * job["band_percent"] / 100))
     padding = max(0, round(eff_w * job["padding_percent"] / 100))
-    inside = bool(job.get("padding_inside", False))
+    if theme in ("poster", "tip"):
+        return eff_w, eff_h, 0, 0, band, padding
+    if job["layout_mode"] == "reference":
+        left, top, right, bottom = MARGINS[theme]
+        overrides = job["margins"]
+        left = overrides.get("left", left)
+        top = overrides.get("top", top)
+        right = overrides.get("right", right)
+        bottom = overrides.get("bottom", bottom)
+        scale = eff_w / (4096 if inside else (4096 - left - right))
+        x, y, r, band = [round(v * scale) for v in (left, top, right, bottom)]
+        if theme in ("strap", "shot_on_one_line"):
+            padding = round(70 * scale)
+        else:
+            padding = x
+        if inside:
+            return eff_w, eff_h, 0, 0, min(eff_h, band), padding
+        return eff_w + x + r, eff_h + y + band, x, y, band, padding
 
-    if theme in ("film", "poster", "tip"):
+    if theme == "film":
         return eff_w, eff_h, 0, 0, band, padding
     if theme == "just_frame":
         return eff_w + 2 * padding, eff_h + 2 * padding, padding, padding, 0, padding
-    if theme in ("strap", "shot_on_one_line", "lightroom"):
+    if inside:
+        return eff_w, eff_h, 0, 0, min(band, eff_h), padding
+    if theme in ("strap", "shot_on_one_line", "monitor", "lightroom"):
         return eff_w, eff_h + band, 0, 0, band, padding
-    if theme == "monitor":
-        if inside:
-            return eff_w, eff_h, 0, 0, band, padding
-        return eff_w, eff_h + band, 0, 0, band, padding
-    # simple, one_line, two_line, shot_on_two_line, custom_one_line, custom_two_line
-    if inside and theme != "simple":
-        return eff_w, eff_h, 0, 0, band, padding
     return eff_w + 2 * padding, eff_h + band + 2 * padding, padding, padding, band, padding
 
 
@@ -271,431 +282,263 @@ def build_theme_layers(
     magick: Path,
     warnings: list[str],
 ) -> list[str]:
-    """Compose all theme overlays/text/logos onto the base ImageMagick argument list."""
+    """Composite prepared sRGB glyphs and color-managed marks onto the Q16 body."""
     args: list[str] = []
     theme = job["theme"]
     if theme in ("none", "just_frame", "cinemascope"):
         return args
+    if band == 0 and theme not in ("film", "poster", "tip"):
+        return args
 
-    inside = bool(job.get("padding_inside", False))
-    alpha = float(job.get("text_alpha", 1.0))
-    shadow_size = float(job.get("shadow_size", 0.0))
-    align = job.get("text_align", "center")
-    font_style = job.get("font_style", "normal")
-    divider = job.get("divider", "∙")
-    fontsize = max(6, round(eff_w * job["font_percent"] / 100))
-    vertical = min(padding, max(1, round(band * 0.16)))
-    footer_y = (eff_h - band) if (inside and theme not in ("simple", "strap", "shot_on_one_line", "lightroom")) else (offset_y + eff_h)
+    reference = job["layout_mode"] == "reference"
+    inside = job["padding_inside"] and theme in INSIDE_THEMES
+    defaults = job["default_templates"] and reference
+    size_scale = canvas_w / 4096
+    font_scale = (job["font_percent"] / 1.65) if reference else job["font_percent"] * 40.96 / 70
+    align = job["text_align"]
+    shadow = job["shadow_size"] * size_scale
+    if theme in ("poster", "tip") and job["shadow_size"] == 0:
+        shadow = 6 * size_scale
+    footer = eff_h - band if inside else offset_y + eff_h
+    right_pad = (canvas_w - eff_w - offset_x if reference and not inside
+                 and theme not in ("strap", "shot_on_one_line") else padding)
+    if reference and inside:
+        right_pad = round(job["margins"].get("right", MARGINS[theme][2]) * size_scale)
+    usable = canvas_w - padding - right_pad
+    fg, muted = text_color, secondary_color
+    if inside and theme != "monitor" and job["appearance"] == "auto":
+        fg, muted = "#ffffff", "#eeeeee"
+        shadow = max(shadow, 3 * size_scale)
 
-    layer_seq = [0]
+    def px(units: float) -> int:
+        return round(units * size_scale)
 
-    def colored_layer(prefix: list[str], path: Path) -> None:
-        run_fn(magick, [*prefix, "-profile", str(srgb), "-profile", str(profile), "+profile", "!icc,*", "-depth", "16", str(path)])
+    def paint(image: Image.Image, x: int, y: int) -> None:
+        # A single tight layer per text slot keeps large TIFFs out of Pillow.
+        path = work / f"ink-{len(args)}.png"
+        image.save(path, compress_level=1)
+        args.extend(["(", "PNG:" + str(path), "-profile", str(srgb), "-profile", str(profile),
+                     ")", "-compose", "Over", "-gravity", "NorthWest",
+                     "-geometry", f"{x:+d}{y:+d}", "-composite"])
 
-    def prepare_text_layer(
-        text: str,
-        available_width: int,
-        available_height: int,
-        color: str,
-        *,
-        h_align: str = "left",
-        nominal: int | None = None,
-        layer_alpha: float = alpha,
-        layer_shadow: float = shadow_size,
-    ) -> tuple[Path, int, int] | None:
-        if not text or not text.strip():
-            return None
-        if available_width < 1 or available_height < 1:
-            warnings.append(f"Text area {layer_seq[0] + 1} has no space")
-            return None
-        idx = layer_seq[0]
-        layer_seq[0] += 1
-        textfile, layer = work / f"text-{idx}.utf8", work / f"text-{idx}.miff"
-        textfile.write_text(text, encoding="utf-8")
-        point = nominal or fontsize
-        gravity = "Center" if h_align == "center" else ("NorthEast" if h_align == "right" else "NorthWest")
-        fill_col = _alpha_hex(color, layer_alpha)
-        for _ in range(8):
-            settings = [
-                "-background", "none",
-                "-fill", fill_col,
-                "-font", str(job["font_path"]),
-                "-density", "72",
-                "-pointsize", str(point),
-                "-gravity", gravity,
-            ]
-            colored_layer([*settings, "label:@" + str(textfile)], layer)
-            tw, th, *_ = image_info_fn(magick, str(layer))
-            if tw > available_width:
-                colored_layer([*settings, "-size", f"{available_width}x", "caption:@" + str(textfile)], layer)
-                tw, th, *_ = image_info_fn(magick, str(layer))
-            if tw <= available_width and th <= available_height:
-                break
-            smaller = max(4, min(point - 1, int(point * min(available_width / tw, available_height / th) * 0.95)))
-            if smaller >= point:
-                warnings.append(f"Text area {idx + 1} omitted: cannot fit without overlap")
-                return None
-            point = smaller
+    def prepare(text: str | list[Run], width: int, height: int, *,
+                size: float = 70, color: str = fg, weight: str = "Light",
+                alignment: str = "center") -> Image.Image | None:
+        if isinstance(text, str):
+            lines = [[Run(t, color, weight)] for t in text.splitlines()]
         else:
-            warnings.append(f"Text area {idx + 1} omitted: cannot fit without overlap")
-            return None
+            lines = [text]
+        return text_image(job, lines, size * size_scale * font_scale, width, height,
+                          alignment, shadow, warnings)
 
-        if font_style == "italic":
-            sheared = work / f"text-{idx}-it.miff"
-            run_fn(magick, [str(layer), "-background", "none", "-shear", "-12x0", "+repage", str(sheared)])
-            layer = sheared
-            tw, th, *_ = image_info_fn(magick, str(layer))
-
-        if layer_shadow > 0:
-            shadowed = work / f"text-{idx}-sh.miff"
-            sigma = max(1.0, round(layer_shadow * max(0.5, eff_w / 1920.0), 2))
-            shadow_color = "#ffffff" if _is_dark_hex(color) else "#000000"
-            run_fn(
-                magick,
-                [
-                    str(layer),
-                    "(",
-                    "+clone",
-                    "-background", shadow_color,
-                    "-shadow", f"80x{sigma}+0+{max(1, round(sigma * 0.4))}",
-                    ")",
-                    "+swap",
-                    "-background", "none",
-                    "-layers", "merge",
-                    "+repage",
-                    "-profile", str(profile),
-                    "+profile", "!icc,*",
-                    "-depth", "16",
-                    str(shadowed),
-                ],
-            )
-            layer = shadowed
-            tw, th, *_ = image_info_fn(magick, str(layer))
-
-        return layer, tw, th
-
-    def text_layer(
-        text: str,
-        slot: tuple[int, int, int, int],
-        color: str,
-        *,
-        h_align: str = "left",
-        nominal: int | None = None,
-        layer_alpha: float = alpha,
-        layer_shadow: float = shadow_size,
-    ) -> None:
-        x, y, available_width, available_height = slot
-        prepared = prepare_text_layer(
-            text,
-            available_width,
-            available_height,
-            color,
-            h_align=h_align,
-            nominal=nominal,
-            layer_alpha=layer_alpha,
-            layer_shadow=layer_shadow,
-        )
-        if prepared is None:
+    def write(text: str | list[Run], x: int, cy: int, width: int, height: int, *,
+              size: float = 70, color: str = fg, weight: str = "Light",
+              alignment: str = "center") -> None:
+        layer = prepare(text, width, height, size=size, color=color, weight=weight, alignment=alignment)
+        if layer is None:
             return
-        layer, tw, th = prepared
-        draw_x = x
-        if h_align == "center":
-            draw_x += max(0, (available_width - tw) // 2)
-        elif h_align == "right":
-            draw_x += max(0, available_width - tw)
-        draw_y = y + max(0, (available_height - th) // 2)
-        args.extend(["(", str(layer), ")", "-compose", "Over", "-gravity", "NorthWest", "-geometry", f"+{draw_x}+{draw_y}", "-composite"])
+        if alignment == "center":
+            x += (width - layer.width) // 2
+        elif alignment == "right":
+            x += width - layer.width
+        paint(layer, x, cy - layer.height // 2)
 
-    def composite_logo(slot_x: int, slot_y: int, slot_w: int, slot_h: int, h_align: str = "center") -> int:
-        res = compose_logo(
-            job=job,
-            resolution=resolution,
-            box_w=slot_w,
-            box_h=slot_h,
-            is_dark=is_dark,
-            bg_color=bg_color,
-            text_color=text_color,
-            secondary_color=secondary_color,
-            work=work,
-            profile=profile,
-            srgb=srgb,
-            run_fn=run_fn,
-            image_info_fn=image_info_fn,
-            magick=magick,
-            warnings=warnings,
+    def logo(width: int, height: int, right: int, center_y: int, *, from_left: bool = False) -> int:
+        if min(width, height) < 1 or resolution.logo_source == "none":
+            return 0
+        if resolution.logo_source == "text_fallback":
+            # Measure the fallback as part of the cluster, just like a vector.
+            layer = prepare(resolution.brand_name or brand, width, height, size=100, weight="Medium")
+            if layer is None:
+                return 0
+            paint(layer, right if from_left else right - layer.width, center_y - layer.height // 2)
+            return layer.width
+        result = compose_logo(
+            job=job, resolution=resolution, box_w=width, box_h=height,
+            is_dark=is_dark, bg_color=bg_color, text_color=fg, secondary_color=muted,
+            work=work, profile=profile, srgb=srgb, run_fn=run_fn, image_info_fn=image_info_fn,
+            magick=magick, warnings=warnings,
         )
-        if res is not None:
-            miff_path, lw, lh = res
-            lx = slot_x + (slot_w - lw) // 2 if h_align == "center" else (slot_x + slot_w - lw if h_align == "right" else slot_x)
-            ly = slot_y + (slot_h - lh) // 2
-            args.extend(["(", str(miff_path), ")", "-compose", "Over", "-gravity", "NorthWest", "-geometry", f"+{lx}+{ly}", "-composite"])
-            return lw
-        if resolution.logo_source == "text_fallback" and brand:
-            brand_font = max(fontsize, min(round(band * 0.6), round(eff_w * job["logo_percent"] / 100 * 0.3)))
-            text_layer(brand, (slot_x, slot_y, slot_w, slot_h), text_color, h_align=h_align, nominal=brand_font)
-        return 0
+        if result is None:
+            return 0
+        path, lw, lh = result
+        lx = right if from_left else right - lw
+        ly = center_y - lh // 2
+        args.extend(["(", str(path), ")", "-compose", "Over", "-gravity", "NorthWest",
+                     "-geometry", f"{lx:+d}{ly:+d}", "-composite"])
+        return lw
 
-    def exposure_line(sep: str = "  ") -> str:
-        items = []
-        if values.get("iso"):
-            items.append(f"ISO{values['iso']}")
-        if values.get("focal") and values["focal"] != "—":
-            items.append(f"{values['focal']}mm")
-        if values.get("aperture"):
-            items.append(f"F{values['aperture']}")
-        if values.get("shutter"):
-            items.append(f"{values['shutter']}s")
-        return sep.join(items)
+    def join(items: list[str], delimiter: str = " ") -> str:
+        return delimiter.join(s.strip() for s in items if s.strip() and s.strip() != "—")
 
-    def camera_line(sep: str = " ") -> str:
-        items = [values.get("make", ""), values.get("model", ""), values.get("lens", "")]
-        return sep.join(i for i in items if i)
+    make, model, lens = (values.get(k, "").strip() for k in ("make", "model", "lens"))
+    camera = [make, model, lens]
+    iso, focal, aperture, shutter = (values.get(k, "") for k in ("iso", "focal", "aperture", "shutter"))
+    exposure = [
+        "ISO" + iso if iso else "", focal + "mm" if focal and focal != "—" else "",
+        "F" + aperture if aperture else "", shutter + "s" if shutter else "",
+    ]
+    divider = f" {job['divider']} " if job["divider"] else " "
+    label = values.get("label", "")
+    date = values.get("date", "")
+    logo_width = round(canvas_w * job["logo_percent"] / 100)
+    footer_center = footer + band // 2
 
-    # --- Theme layouts ---
     if theme == "strap":
-        gap, line_width = max(1, round(eff_w * 0.015)), max(1, round(eff_w / 1920))
-        usable = max(1, canvas_w - 2 * padding)
-        box_h = max(1, band - 2 * vertical)
-        row = max(1, box_h // 2)
+        gap = max(1, px(70))
+        line_width = max(1, px(4))
+        left_top, left_bottom, right_top, right_bottom = (t.strip() for t in texts[:4])
+        has_left = bool(left_top or left_bottom)
+        cap = max(1, round(usable * (0.48 if has_left else 0.72)))
+        row = max(1, round(band * (0.24 if reference else 0.34)))
+        top = prepare(right_top, cap, row, weight="Medium", alignment="left")
+        bottom = prepare(right_bottom, cap, row, color=muted, alignment="left")
+        right_w = max(top.width if top else 0, bottom.width if bottom else 0)
+        right_x = canvas_w - right_pad - right_w
+        for i, layer in enumerate((top, bottom)):
+            if layer is not None:
+                # The reference flushes both rows to the right edge. Keep the
+                # previous left-aligned cluster when percentage layout is chosen.
+                dx = right_w - layer.width if reference else 0
+                cy = footer_center + (row // 2 if i else -(row // 2))
+                paint(layer, right_x + dx, cy - layer.height // 2)
 
-        l_top = texts[0].strip()
-        l_bot = "" if (texts[1].strip() == "—" and l_top) else texts[1].strip()
-        r_top = texts[2].strip()
-        r_bot = "" if (texts[3].strip() == "—" and r_top) else texts[3].strip()
-        has_left = bool(l_top or l_bot)
-        has_right = bool(r_top or r_bot)
-
-        right_cap = max(1, round(usable * 0.48)) if has_left else max(1, round(usable * 0.72))
-        r_top_prep = prepare_text_layer(r_top, right_cap, row, text_color, h_align="left") if r_top else None
-        r_bot_prep = prepare_text_layer(r_bot, right_cap, row, secondary_color, h_align="left") if r_bot else None
-        actual_right_w = max(r_top_prep[1] if r_top_prep else 0, r_bot_prep[1] if r_bot_prep else 0)
-        has_right_drawn = bool(r_top_prep or r_bot_prep) and actual_right_w > 0
-
-        desired_logo = max(1, round(eff_w * job["logo_percent"] / 100))
-        sep_space = (2 * gap + line_width) if has_right_drawn else 0
-        min_left_reserve = max(1, round(usable * 0.20)) if has_left else 0
-        max_logo_slot = max(1, usable - actual_right_w - sep_space - (gap if has_left else 0) - min_left_reserve)
-        logo_slot_w = min(desired_logo, max_logo_slot)
-        if logo_slot_w < desired_logo:
+        reserve = round(usable * 0.2) + gap if has_left else 0
+        limit = right_x - padding - reserve - (2 * gap + line_width if right_w else 0)
+        if limit < logo_width and resolution.logo_source != "none":
             warnings.append("Logo area reduced to retain space for metadata")
-
-        logo_res = compose_logo(
-            job=job,
-            resolution=resolution,
-            box_w=logo_slot_w,
-            box_h=box_h,
-            is_dark=is_dark,
-            bg_color=bg_color,
-            text_color=text_color,
-            secondary_color=secondary_color,
-            work=work,
-            profile=profile,
-            srgb=srgb,
-            run_fn=run_fn,
-            image_info_fn=image_info_fn,
-            magick=magick,
-            warnings=warnings,
-        )
-        brand_prep = None
-        if logo_res is None and resolution.logo_source == "text_fallback" and brand:
-            brand_font = max(fontsize, min(round(band * 0.6), round(eff_w * job["logo_percent"] / 100 * 0.3)))
-            brand_prep = prepare_text_layer(brand, logo_slot_w, box_h, text_color, h_align="right", nominal=brand_font)
-
-        logo_layer = logo_res if logo_res is not None else brand_prep
-        actual_lw = logo_layer[1] if logo_layer is not None else 0
-
-        if has_right_drawn:
-            right_block_x = max(padding, canvas_w - padding - actual_right_w)
-            if r_top_prep is not None:
-                layer, tw, th = r_top_prep
-                args.extend([
-                    "(", str(layer), ")", "-compose", "Over", "-gravity", "NorthWest",
-                    "-geometry", f"+{right_block_x}+{footer_y + vertical + max(0, (row - th) // 2)}",
-                    "-composite",
-                ])
-            if r_bot_prep is not None:
-                layer, tw, th = r_bot_prep
-                args.extend([
-                    "(", str(layer), ")", "-compose", "Over", "-gravity", "NorthWest",
-                    "-geometry", f"+{right_block_x}+{footer_y + vertical + row + max(0, (row - th) // 2)}",
-                    "-composite",
-                ])
-            separator_x = max(padding, right_block_x - gap - line_width)
-            line = work / "separator.miff"
-            colored_layer(["-size", f"{line_width}x{box_h}", "xc:" + secondary_color], line)
-            args.extend([
-                "(", str(line), ")", "-compose", "Over", "-gravity", "NorthWest",
-                "-geometry", f"+{separator_x}+{footer_y + vertical}",
-                "-composite",
-            ])
-            logo_x = max(padding, separator_x - gap - actual_lw)
-        else:
-            separator_x = canvas_w - padding
-            logo_x = max(padding, canvas_w - padding - actual_lw)
-
-        if logo_layer is not None:
-            l_path, _, l_h = logo_layer
-            args.extend([
-                "(", str(l_path), ")", "-compose", "Over", "-gravity", "NorthWest",
-                "-geometry", f"+{logo_x}+{footer_y + vertical + max(0, (box_h - l_h) // 2)}",
-                "-composite",
-            ])
-
-        left_bound = (logo_x - gap) if actual_lw > 0 else ((separator_x - gap) if has_right_drawn else (canvas_w - padding))
-        left_width = max(1, left_bound - padding)
-        if l_top:
-            text_layer(l_top, (padding, footer_y + vertical, left_width, row), text_color, h_align="left")
-        if l_bot:
-            text_layer(l_bot, (padding, footer_y + vertical + row, left_width, row), secondary_color, h_align="left")
+        logo_end = right_x - (2 * gap + line_width if right_w else 0)
+        logo_h = max(1, round(band * (140 / 300 if reference else 0.68)))
+        lw = logo(min(limit, logo_width), logo_h, logo_end, footer_center)
+        if right_w and lw:
+            line = Image.new("RGBA", (line_width, logo_h), muted)
+            if reference:
+                line.putalpha(105)
+            paint(line, right_x - gap - line_width, footer_center - logo_h // 2)
+        left_w = (logo_end - lw if lw else right_x) - padding - gap
+        for i, value in enumerate((left_top, left_bottom)):
+            write(value, padding, footer_center + (row // 2 if i else -(row // 2)), left_w, row,
+                  color=muted if i else fg, weight="Light" if i else "Medium", alignment="left")
 
     elif theme == "simple":
-        joined = "\n".join(t for t in texts if t.strip())
-        if values.get("label"):
-            joined = (joined + "\n" + values["label"]).strip()
-        text_layer(joined, (padding, footer_y + vertical, canvas_w - 2 * padding, max(1, band - 2 * vertical)),
-                   text_color, h_align="center")
-
-    elif theme in ("one_line", "custom_one_line"):
-        if values.get("label") and offset_y > 0:
-            text_layer(values["label"], (padding, 2, canvas_w - 2 * padding, max(1, offset_y - 4)),
-                       secondary_color, h_align="center", nominal=max(5, round(fontsize * 0.8)))
-        if theme == "one_line":
-            parts = [t.strip() for t in texts if t.strip()]
-            line_text = f" {divider} ".join(parts) if parts else f" {divider} ".join(x for x in (camera_line(), exposure_line(f" {divider} ")) if x)
+        if defaults:
+            title = [Run(make + (" " if model else ""), fg, "Bold"), Run(model, fg)]
+            rows = [(title, 98, fg, 100), (join(exposure, divider), 199, muted, 50),
+                    (date, 280, muted, 30), (label, 343, muted, 40)]
+            for line, position, color, size in rows:
+                write(line, padding, footer + round(band * position / 400), usable,
+                      round(band * (0.27 if position == 98 else 0.15)), color=color, size=size)
         else:
-            line_text = texts[0].strip() or values.get("label", "")
-        text_layer(line_text, (max(padding, 8), footer_y + vertical, max(1, canvas_w - 2 * max(padding, 8)), max(1, band - 2 * vertical)),
-                   text_color, h_align=align, layer_shadow=max(shadow_size, 8.0) if inside else shadow_size)
+            entries = [t for t in texts[:4] if t.strip()]
+            if label:
+                entries.append(label)
+            write("\n".join(entries), padding, footer_center, usable, band)
 
-    elif theme in ("two_line", "custom_two_line"):
-        if values.get("label") and offset_y > 0:
-            text_layer(values["label"], (padding, 2, canvas_w - 2 * padding, max(1, offset_y - 4)),
-                       secondary_color, h_align="center", nominal=max(5, round(fontsize * 0.8)))
-        if theme == "two_line":
-            line1 = f" {divider} ".join(t.strip() for t in (texts[2], texts[3]) if t.strip()) or camera_line()
-            line2 = f" {divider} ".join(t.strip() for t in (texts[0], texts[1]) if t.strip()) or exposure_line(f" {divider} ")
+    elif theme in ("one_line", "two_line", "custom_one_line", "custom_two_line", "shot_on_two_line"):
+        if label and (offset_y or inside) and not theme.startswith("custom_"):
+            header = offset_y if not inside else min(eff_h // 4, px(100))
+            write(label, padding, header // 2, usable, header, color=muted, size=50)
+        if theme == "shot_on_two_line":
+            body = join(camera[:2])
+            write("shot on " + body if body else "", padding, footer + band // 3, usable, band // 2,
+                  size=80, weight="Medium")
+            write(join(exposure, "    "), padding, footer + 2 * band // 3, usable, band // 3,
+                  size=50, color=muted)
         else:
-            line1, line2 = texts[0].strip(), texts[1].strip()
-        row = max(1, (band - 2 * vertical) // 2)
-        h_pad = max(padding, 8)
-        sh = max(shadow_size, 8.0) if inside else shadow_size
-        text_layer(line1, (h_pad, footer_y + vertical, max(1, canvas_w - 2 * h_pad), row), text_color, h_align=align, layer_shadow=sh)
-        text_layer(line2, (h_pad, footer_y + vertical + row, max(1, canvas_w - 2 * h_pad), row), secondary_color, h_align=align, nominal=max(5, round(fontsize * 0.85)), layer_shadow=sh)
+            if theme.startswith("custom_"):
+                lines = texts[:2] if theme == "custom_two_line" else texts[:1]
+            elif theme == "one_line":
+                lines = [join(camera + exposure if defaults else texts[:4], divider)]
+            else:
+                lines = [join(camera if defaults else texts[2:4], divider),
+                         join(exposure if defaults else texts[:2], divider)]
+            for i, line in enumerate(lines):
+                dy = (1 - 2 * i) * round(band * 0.135) if len(lines) == 2 else 0
+                write(line, padding, footer_center - dy, usable,
+                      round(band * (0.27 if len(lines) == 2 else 0.75)), alignment=align)
 
     elif theme == "shot_on_one_line":
-        h_pad = max(padding, max(8, round(eff_w * 0.02)))
-        usable = max(1, canvas_w - 2 * h_pad)
-        box_h = max(1, band - 2 * vertical)
-        logo_box_w = min(max(1, round(eff_w * job["logo_percent"] / 100 * 0.85)), max(1, round(usable * 0.16)))
-        lw = composite_logo(h_pad, footer_y + vertical, logo_box_w, box_h, h_align="left")
-        left_x = h_pad + (lw + max(8, round(eff_w * 0.012)) if lw > 0 else 0)
-        right_w = max(1, round(usable * 0.38))
-        left_w = max(1, canvas_w - h_pad - right_w - left_x - 8)
-        cam_txt = f"Shot on {camera_line()}" if camera_line() else "Shot on"
-        exp_txt = exposure_line("  ")
-        text_layer(cam_txt, (left_x, footer_y + vertical, left_w, box_h), text_color, h_align="left")
-        text_layer(exp_txt, (canvas_w - h_pad - right_w, footer_y + vertical, right_w, box_h), secondary_color, h_align="right")
-
-    elif theme == "shot_on_two_line":
-        if values.get("label") and offset_y > 0:
-            text_layer(values["label"], (padding, 2, canvas_w - 2 * padding, max(1, offset_y - 4)),
-                       secondary_color, h_align="center", nominal=max(5, round(fontsize * 0.8)))
-        h_pad = max(padding, 8)
-        row = max(1, (band - 2 * vertical) // 2)
-        make_model = " ".join(x for x in (values.get("make", ""), values.get("model", "")) if x)
-        line1 = f"shot on {make_model}".strip()
-        line2 = exposure_line("   ")
-        text_layer(line1, (h_pad, footer_y + vertical, max(1, canvas_w - 2 * h_pad), row), text_color, h_align="center")
-        text_layer(line2, (h_pad, footer_y + vertical + row, max(1, canvas_w - 2 * h_pad), row), secondary_color, h_align="center", nominal=max(5, round(fontsize * 0.82)))
+        lw = 0
+        if job["extra_logos"]:
+            lw = logo(min(logo_width, round(usable * 0.16)), round(band * 0.75),
+                      padding, footer_center, from_left=True)
+        x = padding + (lw + px(50) if lw else 0)
+        right = prepare(join(exposure, "  "), round(0.38 * usable), band, color=muted)
+        end = canvas_w - right_pad
+        if right is not None:
+            end -= right.width
+            paint(right, end, footer_center - right.height // 2)
+        caption = join(camera)
+        if caption:
+            write([Run("Shot on  ", muted), Run(caption, fg, "Medium")],
+                  x, footer_center, end - x - px(40), band, alignment="left")
 
     elif theme == "film":
-        # Retro camera data-back stamp in bottom corners of photo
-        margin = max(12, round(eff_w * 0.03))
-        stamp_h = max(24, round(eff_h * 0.18))
-        stamp_y = eff_h - margin - stamp_h
-        row = max(8, stamp_h // 3)
-        half_w = max(1, (eff_w - 2 * margin) // 2 - 8)
-        sh = max(shadow_size, 8.0)
-        l1 = values.get("artist") or values.get("date")
-        l2 = " ".join(x for x in (values.get("make", ""), values.get("model", "")) if x)
-        l3 = values.get("lens", "")
-        text_layer(l1, (margin, stamp_y, half_w, row), text_color, h_align="left", nominal=max(5, round(fontsize * 0.82)), layer_shadow=sh)
-        text_layer(l2, (margin, stamp_y + row, half_w, row), text_color, h_align="left", nominal=fontsize, layer_shadow=sh)
-        text_layer(l3, (margin, stamp_y + 2 * row, half_w, row), text_color, h_align="left", nominal=max(5, round(fontsize * 0.88)), layer_shadow=sh)
-        r_lines = [
-            f"ISO {values['iso']}" if values.get("iso") else "",
-            f"{values['shutter']} s" if values.get("shutter") else "",
-            f"F {values['aperture']}" if values.get("aperture") else "",
-        ]
-        for ri, r_txt in enumerate(r_lines):
-            text_layer(r_txt, (eff_w - margin - half_w, stamp_y + ri * row, half_w, row), text_color, h_align="right", nominal=round(fontsize * 1.1), layer_shadow=sh)
+        # The data back is anchored to the body, never to a padded edge.
+        margin = min(px(100), eff_w // 8, eff_h // 8)
+        step = min(px(100), max(1, (eff_h - 2 * margin) // 3))
+        bottom = offset_y + eff_h - margin
+        x = offset_x + margin
+        left_w = round((eff_w - 2 * margin) * 0.65)
+        right_w = eff_w - 2 * margin - left_w
+        for idx, (first, unit, value) in enumerate((
+                (job["artist"].strip() or date, "F", aperture),
+                (join(camera[:2]), "SEC", shutter),
+                (lens, "ISO", iso))):
+            cy = bottom - (2 - idx) * step - step // 2
+            write(first.upper(), x, cy, left_w, step, size=32 if idx == 0 else 44,
+                  weight="Segment", alignment="left")
+            if value:
+                write([Run(unit + " ", fg, "Segment", 0.54), Run(value, fg, "Segment")],
+                      x + left_w, cy, right_w, step, size=63, alignment="right")
 
     elif theme == "monitor":
-        if inside:
-            bar = work / "monitor-bar.miff"
-            colored_layer(["-size", f"{canvas_w}x{band}", "xc:" + bg_color], bar)
-            args.extend(["(", str(bar), ")", "-compose", "Over", "-gravity", "NorthWest", "-geometry", f"+0+{eff_h - band}", "-composite"])
-        cols = [
-            f"F{values['aperture']}" if values.get("aperture") else "",
-            f"{values['shutter']}s" if values.get("shutter") else "",
-            f"ISO{values['iso']}" if values.get("iso") else "",
-            f"{values['focal']}mm" if values.get("focal") and values["focal"] != "—" else "",
-        ]
-        target_w = (canvas_w // 2) if job.get("compact") else canvas_w
-        start_x = (canvas_w - target_w) // 2
-        col_w = max(1, target_w // 4)
-        for ci, txt in enumerate(cols):
-            text_layer(txt, (start_x + ci * col_w, footer_y + vertical, col_w, max(1, band - 2 * vertical)), text_color, h_align="center")
+        if inside and band:
+            paint(Image.new("RGBA", (eff_w, band), bg_color), 0, footer)
+        span = usable // 2 if job["compact"] else usable
+        start = padding + (usable - span) // 2
+        for i, value in enumerate((exposure[2], exposure[3], exposure[0], exposure[1])):
+            center = start + round((i + 1) * span / 5)
+            write(value, center - span // 10, footer_center, span // 5, band, weight="Medium")
 
     elif theme == "lightroom":
-        h_pad = max(padding, max(12, round(eff_w * 0.025)))
-        usable = max(1, canvas_w - 2 * h_pad)
-        box_h = max(1, band - 2 * vertical)
-        w_left = max(1, round(usable * 0.30))
-        w_right = max(1, round(usable * 0.24))
-        w_mid = max(1, usable - w_left - w_right - 16)
-        text_layer(exposure_line("   "), (h_pad, footer_y + vertical, w_left, box_h), text_color, h_align="left")
-        text_layer(camera_line("   "), (h_pad + w_left + 8, footer_y + vertical, w_mid, box_h), secondary_color, h_align="center")
-        text_layer(values.get("date", ""), (canvas_w - h_pad - w_right, footer_y + vertical, w_right, box_h), secondary_color, h_align="right")
+        left = join([exposure[i] for i in (0, 3, 2, 1)], "    ")
+        side = round(usable * 0.26)
+        write(left, padding, footer_center, side, band, size=50, alignment="left")
+        write(join(camera, "    "), padding + side, footer_center, usable - 2 * side, band, size=50)
+        write(date, canvas_w - right_pad - side, footer_center, side, band, size=50, alignment="right")
 
     elif theme == "poster":
-        margin = max(14, round(eff_w * 0.04))
-        sh = max(shadow_size, 12.0)
-        top_y = max(12, round(eff_h * 0.06))
-        top_w = max(1, eff_w - 2 * margin)
-        t1 = texts[0] if texts[0].strip() else values.get("date", "")
-        t2 = texts[1] if texts[1].strip() else (camera_line() or "EXIF FRAME")
-        t3 = texts[2] if texts[2].strip() else exposure_line("  ")
-        t4 = texts[3] if texts[3].strip() else (values.get("artist") or values.get("label", ""))
-        text_layer(t1, (margin, top_y, top_w, max(10, round(fontsize * 1.4))), secondary_color, h_align="left", nominal=fontsize, layer_shadow=sh)
-        text_layer(t2, (margin, top_y + round(fontsize * 1.7), top_w, max(12, round(fontsize * 2.6))), text_color, h_align="left", nominal=round(fontsize * 2.0), layer_shadow=sh)
-        text_layer(t3, (margin, top_y + round(fontsize * 4.4), top_w, max(10, round(fontsize * 1.6))), text_color, h_align="left", nominal=round(fontsize * 1.15), layer_shadow=sh)
-        bot_y = eff_h - margin - max(16, round(fontsize * 2.2))
-        text_layer(t4, (margin, bot_y, max(1, round(top_w * 0.65)), max(12, round(fontsize * 1.8))), text_color, h_align="left", nominal=round(fontsize * 1.15), layer_shadow=sh)
-        composite_logo(eff_w - margin - max(20, round(eff_w * job["logo_percent"] / 100)), bot_y,
-                       max(20, round(eff_w * job["logo_percent"] / 100)), max(16, round(fontsize * 2.0)), h_align="right")
+        # Keep the five type levels; use real metadata instead of demo copy.
+        content = [date, join(camera[:2]), lens, label or job["artist"].strip(),
+                   texts[4] or join(exposure, "  ")] if defaults else texts
+        scale = min(size_scale, eff_h / 1780)
+        margin = px(150)
+        lw = 0
+        if job["extra_logos"]:
+            lw = logo(min(logo_width, eff_w // 3), round(150 * scale),
+                      eff_w - margin, eff_h - round(450 * scale))
+        for i, (position, size, slot_h) in enumerate((
+                (400, 80, 110), (575, 200, 225), (817, 200, 240),
+                (-525, 150, 165), (-395, 80, 102))):
+            cy = (eff_h if position < 0 else 0) + round(position * scale)
+            width = eff_w - 2 * margin - (lw + margin if i >= 3 and lw else 0)
+            write(content[i], margin - round(shadow * 1.8), cy, width, round(slot_h * scale),
+                  size=size * scale / size_scale, weight="Light" if i in (0, 4) else "Medium", alignment="left")
 
     elif theme == "tip":
-        margin = max(14, round(eff_w * 0.04))
-        sh = max(shadow_size, 12.0)
-        top_w = max(1, eff_w - 2 * margin)
-        tag = values.get("label") or texts[2] or "TIP"
-        title = texts[3] or camera_line()
-        desc = texts[1] or values.get("date", "")
-        text_layer(tag, (margin, max(10, round(eff_h * 0.06)), top_w, max(12, round(fontsize * 2.0))), text_color, h_align="center", nominal=round(fontsize * 1.5), layer_shadow=sh)
-        text_layer(title, (margin, max(16, round(eff_h * 0.06)) + round(fontsize * 2.2), top_w, max(12, round(fontsize * 1.8))), text_color, h_align="center", nominal=round(fontsize * 1.2), layer_shadow=sh)
-        bot_y = eff_h - margin - max(18, round(fontsize * 3.0))
-        text_layer(desc, (margin, bot_y, top_w, max(10, round(fontsize * 1.4))), secondary_color, h_align="center", nominal=fontsize, layer_shadow=sh)
-        cols = [
-            f"F{values['aperture']}" if values.get("aperture") else "",
-            f"{values['shutter']}s" if values.get("shutter") else "",
-            f"ISO{values['iso']}" if values.get("iso") else "",
-            f"{values['focal']}mm" if values.get("focal") and values["focal"] != "—" else "",
-        ]
-        target_w = max(1, eff_w // 2)
-        start_x = (eff_w - target_w) // 2
-        col_w = max(1, target_w // 4)
-        for ci, txt in enumerate(cols):
-            text_layer(txt, (start_x + ci * col_w, eff_h - margin - round(fontsize * 1.4), col_w, max(10, round(fontsize * 1.3))), text_color, h_align="center", nominal=max(5, round(fontsize * 0.9)), layer_shadow=sh)
+        scale = min(size_scale, eff_h / 1450)
+        content = [label or "TIP", join(camera[:2]), lens, date] if defaults else texts
+        if not job["hide_tip_text"]:
+            for i, (position, size, slot_h, weight) in enumerate((
+                    (248, 140, 174, "Bold"), (459, 120, 158, "Medium"),
+                    (-386, 95, 115, "ExtraLight"), (-281, 95, 112, "ExtraLight"))):
+                cy = (eff_h if position < 0 else 0) + round(position * scale)
+                write(content[i], px(100), cy, eff_w - 2 * px(100), round(slot_h * scale),
+                      size=size * scale / size_scale, weight=weight)
+        for i, value in enumerate((exposure[2], exposure[3], exposure[0], exposure[1])):
+            center = round((0.35 + 0.1 * i) * eff_w)
+            write(value, center - eff_w // 20, eff_h - round(125 * scale),
+                  eff_w // 10, round(110 * scale), size=60 * scale / size_scale, weight="Medium")
 
     return args

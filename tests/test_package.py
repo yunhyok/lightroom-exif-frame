@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -77,6 +78,49 @@ class PackageSmokeTests(unittest.TestCase):
         tags = json.loads(result.stdout)[0]
         self.assertEqual(tags.get("Artist"), "Filtered Package Copyright")
 
+    def test_lua_to_frozen_helper_export(self):
+        # Only Lightroom's SDK is substituted. Pass Lua's JSON to the real
+        # frozen executable and decode its response with the plug-in's Json.lua.
+        if __package__:
+            from .test_lua import LuaTests
+        else:
+            from test_lua import LuaTests
+
+        fixture = LuaTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        shutil.copyfile(self.input, fixture.input)
+        fixture.lua.globals().FONT_PATH = self.font.as_posix()
+        jobs = []
+
+        def run_helper(command):
+            match = re.fullmatch(r'""(.+)" --job "([^"]+)""', command)
+            self.assertTrue(match, command)
+            self.assertEqual(Path(match[1]), ROOT / "LightroomExifFrame.lrplugin/bin/frame-helper.exe")
+            job = Path(match[2])
+            jobs.append(json.loads(job.read_text(encoding="utf-8")))
+            return subprocess.run([str(self.helper), "--job", str(job)], cwd=self.folder,
+                                  env=self.environment, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW).returncode
+
+        fixture.lua.globals().invoke_real = run_helper
+        fixture.lua.execute('''
+            import('LrTasks').execute=invoke_real
+            local f=require('Frame'); local c=CONTEXT(); local dir=f.temporary(c)
+            f.diagnostics()
+            assert(messages[1]:find('SVG files: 93/93',1,true) and not messages[1]:find('[MISSING]',1,true))
+            local p=SETTINGS(); p.ef_format='png'
+            local strap=f.run(p, PHOTO, INPUT_PATH, dir, false)
+            assert(strap.ok and strap.brand_info.brand_id=='sony-alpha' and strap.height==358)
+            p.ef_theme='custom_two_line'; p.ef_template1='Custom {make}'; p.ef_template2='ISO{iso}'
+            local preview=f.run(p, PHOTO, INPUT_PATH, dir, true)
+            assert(preview.ok and preview.width==512 and preview.height==320)
+            c:cleanup()
+        ''')
+        self.assertEqual(len(jobs), 2)
+        self.assertTrue(Path(jobs[0]["output_path"]).is_file())
+        self.assertFalse(Path(jobs[1]["output_path"]).exists())
+        self.assertEqual(fixture.source.read_bytes(), b"source remains untouched")
+
     def test_frozen_inspect_cli_without_dev_runtime(self):
         inspect_res = self.folder / "inspect-res.json"
         inspect_job = self.folder / "inspect-job [한글].json"
@@ -115,7 +159,13 @@ class PackageSmokeTests(unittest.TestCase):
             self.assertEqual(result["brand_info"]["era_id"], "1987")
             self.assertEqual(result["brand_info"]["logo_source"], "builtin_svg")
             self.assertEqual((self.bundle / "licenses" / "RESVG_PY.txt").is_file(), True)
-            self.assertEqual((result["width"], result["height"]), (512, 357))
+            self.assertTrue((self.bundle / "licenses" / "PILLOW.txt").is_file())
+            fonts = self.bundle / "assets" / "fonts"
+            for name in ("Barlow-ExtraLight.ttf", "Barlow-Light.ttf", "Barlow-Medium.ttf", "Barlow-Bold.ttf",
+                         "DSEG14Classic-Regular.ttf", "Barlow-OFL.txt", "DSEG-LICENSE.txt"):
+                self.assertTrue((fonts / name).is_file(), name)
+            # 320px body + round(300 * 512 / 4096) for Strap.
+            self.assertEqual((result["width"], result["height"]), (512, 358))
             output = Path(result["output_path"])
             outputs[fmt] = output
             data = output.read_bytes()

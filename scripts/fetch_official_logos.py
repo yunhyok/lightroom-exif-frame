@@ -1,4 +1,4 @@
-"""Fetch (optional), sanitize, color-normalize, and tightly crop all 93 official vector SVGs."""
+"""Prepare the catalog's sourced, derived and retained brand SVGs."""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE_DIR = ROOT / "build" / "logo-cache" / "raw"
 ASSETS_DIR = ROOT / "helper" / "assets" / "logos"
 SOURCES_JSON = Path(__file__).resolve().parent / "logo_sources.json"
-UA = "LightroomExifFrame/0.2.2 (https://github.com/yunhyok/lightroom-exif-frame; contact@yunhyok.dev) python-urllib"
+UA = "LightroomExifFrame/0.3.0 (https://github.com/yunhyok/lightroom-exif-frame) python-urllib"
 
 NAMED_HEX = {
     "black": "#000000",
@@ -626,6 +626,9 @@ def main() -> None:
 
         # Validate well-formed XML
         ET.fromstring(final.encode("utf-8"))
+        if out_path.as_posix().endswith("/motorola/2013.svg"):
+            # The inner M is a knockout, including when the outer circle is white.
+            final = final.replace("fill:#FFFFFF;", "fill:{{CONTRAST}};")
         out_path.write_text(final.strip() + "\n", encoding="utf-8")
 
     print(f"Successfully normalized and verified {len(entries)} official pure-vector SVGs.")

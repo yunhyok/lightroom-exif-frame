@@ -1,4 +1,4 @@
-"""Lightroom TIFF16 frame renderer and brand/era inspector. Runtime dependencies: ImageMagick Q16, ExifTool, resvg."""
+"""Lightroom TIFF16 frame renderer using ImageMagick Q16, ExifTool, Pillow and resvg."""
 from __future__ import annotations
 
 import argparse
@@ -141,12 +141,12 @@ def validate(job: object, *, inspect_only: bool = False) -> dict[str, Any]:
     for name, default, choices in (
         ("format", "jpg", {"jpg", "png", "webp"}),
         ("theme", "strap", themes.THEMES),
-        ("appearance", "light", {"auto", "light", "dark", "custom"}),
+        ("appearance", "auto", {"auto", "light", "dark", "custom"}),
         ("color_space", "sRGB", {"sRGB", "AdobeRGB", "ProPhotoRGB"}),
         ("focal_mode", "equivalent", {"equivalent", "actual", "ratio"}),
     ):
         result[name] = job.get(name, default)
-        if result[name] not in choices:
+        if not isinstance(result[name], str) or result[name] not in choices:
             raise ValueError(f"Invalid {name}")
 
     for name in ("preview", "lossless", "remove_person_info"):
@@ -171,7 +171,17 @@ def validate(job: object, *, inspect_only: bool = False) -> dict[str, Any]:
     # v0.2.0 layout, typography, logo CI, and metadata controls
     result["aspect_ratio"] = _allowed_opt(job, "aspect_ratio", themes.ASPECT_RATIOS, "free")
     result["no_crop"] = _bool_opt(job, "no_crop", False)
-    result["padding_inside"] = _bool_opt(job, "padding_inside", False)
+    result["layout_mode"] = _allowed_opt(job, "layout_mode", ("reference", "manual"), "reference")
+    reference = result["layout_mode"] == "reference"
+    result["padding_inside"] = _bool_opt(job, "padding_inside", reference and result["theme"].startswith("custom_"))
+    result["theme_fonts"] = _bool_opt(job, "theme_fonts", reference)
+    result["extra_logos"] = _bool_opt(job, "extra_logos", not reference)
+    result["hide_tip_text"] = _bool_opt(job, "hide_tip_text", False)
+    result["poster_caption"] = _str_opt(job, "poster_caption", "", 2048)
+    margins = job.get("margins", {})
+    if not isinstance(margins, dict) or set(margins) - {"top", "bottom", "left", "right"}:
+        raise ValueError("Invalid frame margins")
+    result["margins"] = {k: number(margins, k, 0, 0, 1536) for k in margins}
     result["text_alpha"] = number(job, "text_alpha", 1.0, 0.05, 1.0)
     result["shadow_size"] = number(job, "shadow_size", 0.0, 0.0, 50.0)
     result["text_align"] = _allowed_opt(job, "text_align", ("left", "center", "right"), "center")
@@ -206,6 +216,7 @@ def validate(job: object, *, inspect_only: bool = False) -> dict[str, Any]:
     if not isinstance(templates, list) or len(templates) != 4 or any(not isinstance(t, str) or len(t) > 2048 or "\x00" in t for t in templates):
         raise ValueError("templates must contain four strings of at most 2048 characters")
     result["templates"] = templates
+    result["default_templates"] = templates == DEFAULT_TEMPLATES
 
     data = job.get("metadata", {})
     if not isinstance(data, dict) or any(not isinstance(v, (str, int, float)) or isinstance(v, bool) or len(str(v)) > 2048 or "\x00" in str(v) for v in data.values()):
@@ -232,6 +243,8 @@ def validate(job: object, *, inspect_only: bool = False) -> dict[str, Any]:
     else:
         need_font = result["theme"] not in ("none", "just_frame", "cinemascope")
         result["font_path"] = absolute_path(job.get("font_path", str(font_default)), "font_path", exists=need_font)
+    if result.get("output_path") == result["font_path"]:
+        raise ValueError("Output cannot overwrite the font")
     return result
 
 
@@ -339,13 +352,8 @@ def atomic_json(path: Path, data: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def inspect(raw_job: dict[str, Any]) -> dict[str, Any]:
-    """Fast brand, era, and CI SVG detection for Lightroom Preview/UI feedback."""
-    job = validate(raw_job, inspect_only=True)
-    warnings: list[str] = []
-    exiftool = tool("EXIF_FRAME_EXIFTOOL", "exiftool/exiftool.exe")
+def _resolve_logo(job: dict[str, Any], exiftool: Path, warnings: list[str]) -> logos.LogoResolution:
     raw_make, raw_model = _resolve_raw_make_model(job, exiftool, warnings)
-    _, _, _, is_dark = themes.resolve_theme_colors(job)
     resolution = logos.resolve_logo(
         raw_make,
         raw_model,
@@ -354,8 +362,20 @@ def inspect(raw_job: dict[str, Any]) -> dict[str, Any]:
         manual_brand=job["manual_brand"],
         manual_era=job["manual_era"],
         user_logos=job["logos"],
-        is_dark=is_dark,
     )
+    if resolution.user_logo_path and resolution.logo_source != "user_override":
+        warnings.append(f"Registered logo unavailable for {resolution.brand_name}. Using {resolution.logo_source}.")
+    if resolution.brand_id and resolution.era_id and resolution.logo_source == "text_fallback":
+        warnings.append(f"Missing bundled logo for {resolution.brand_name}. Using text.")
+    return resolution
+
+
+def inspect(raw_job: dict[str, Any]) -> dict[str, Any]:
+    """Fast brand, era, and CI SVG detection for Lightroom Preview/UI feedback."""
+    job = validate(raw_job, inspect_only=True)
+    warnings: list[str] = []
+    exiftool = tool("EXIF_FRAME_EXIFTOOL", "exiftool/exiftool.exe")
+    resolution = _resolve_logo(job, exiftool, warnings)
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -387,7 +407,7 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("WebP dimensions cannot exceed 16383 pixels")
 
     bg_color, text_color, secondary_color, is_dark = themes.resolve_theme_colors(job)
-    eff_w, eff_h, crop_spec, pad_to_ratio = themes.prepare_body_transform(
+    eff_w, eff_h, crop_box, pad_to_ratio = themes.prepare_body_transform(
         body_width, body_height, job["aspect_ratio"], job["no_crop"], job["theme"]
     )
     width, height, offset_x, offset_y, band, padding = themes.compute_canvas_geometry(job, eff_w, eff_h)
@@ -398,17 +418,7 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
     pad_x = ((eff_w - body_width) // 2) if pad_to_ratio else 0
     pad_y = ((eff_h - body_height) // 2) if pad_to_ratio else 0
 
-    raw_make, raw_model = _resolve_raw_make_model(job, exiftool, warnings)
-    resolution = logos.resolve_logo(
-        raw_make,
-        raw_model,
-        logo_mode=job["logo_mode"],
-        logo_style=job["logo_style"],
-        manual_brand=job["manual_brand"],
-        manual_era=job["manual_era"],
-        user_logos=job["logos"],
-        is_dark=is_dark,
-    )
+    resolution = _resolve_logo(job, exiftool, warnings)
 
     with tempfile.TemporaryDirectory(prefix=".exif-frame-", dir=job["output_path"].parent) as temporary:
         work = Path(temporary)
@@ -417,12 +427,13 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
         srgb = profile if job["color_space"] == "sRGB" else srgb_profile(magick)
 
         body_args = [source, "+profile", "*", "-profile", str(profile), "+repage"]
-        if crop_spec:
-            body_args.extend(["-crop", crop_spec, "+repage"])
+        if crop_box is not None:
+            left, top, cropped_w, cropped_h = crop_box
+            body_args.extend(["-crop", f"{cropped_w}x{cropped_h}+{left}+{top}", "+repage"])
 
         need_canvas = (
-            width != (eff_w if crop_spec else body_width)
-            or height != (eff_h if crop_spec else body_height)
+            width != eff_w
+            or height != eff_h
             or offset_x != 0
             or offset_y != 0
             or pad_to_ratio
@@ -443,12 +454,13 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
         if job["theme"] not in ("none", "just_frame", "cinemascope"):
             values, brand = formatting.resolve_display_values(job, exiftool, warnings, era_label=resolution.era_label)
             texts = formatting.expand_templates(
-                job["templates"],
+                [*job["templates"], job["poster_caption"]],
                 values,
                 show_make=job["show_make"],
                 show_model=job["show_model"],
                 show_lens=job.get("show_lens", True),
                 show_exposure=job["show_exposure"],
+                omit_missing=True,
             )
             layer_args = themes.build_theme_layers(
                 job=job,
@@ -511,8 +523,6 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Renderer lost or changed destination ICC profile")
 
         if not job["preview"]:
-            meta_bw = body_width if pad_to_ratio else eff_w
-            meta_bh = body_height if pad_to_ratio else eff_h
             meta_ox = offset_x + pad_x
             meta_oy = offset_y + pad_y
             warnings.extend(
@@ -523,8 +533,9 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
                     format=fmt,
                     width=final_width,
                     height=final_height,
-                    body_width=meta_bw,
-                    body_height=meta_bh,
+                    body_width=body_width,
+                    body_height=body_height,
+                    crop_box=crop_box,
                     offset_x=meta_ox,
                     offset_y=meta_oy,
                     remove_person_info=job["remove_person_info"],
@@ -564,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         if job_path.stat().st_size > 1024 * 1024:
             raise ValueError("Job exceeds 1 MiB")
         job = json.loads(job_path.read_text(encoding="utf-8-sig"))
-        result_path = absolute_path(job.get("result_path"), "result_path")
+        candidate = absolute_path(job.get("result_path"), "result_path")
         protected = {job_path}
         for key in ("input_path", "source_path", "output_path", "font_path"):
             if job.get(key):
@@ -572,9 +583,13 @@ def main(argv: list[str] | None = None) -> int:
         for value in job.get("logos", {}).values() if isinstance(job.get("logos", {}), dict) else []:
             if value:
                 protected.add(absolute_path(value, "logo"))
-        if result_path in protected:
-            result_path = None
+        if candidate in protected:
             raise ValueError("Result path cannot overwrite job, source, input, font, logo, or output")
+        if candidate.suffix.lower() != ".json":
+            raise ValueError("Result path must be a JSON file")
+        result_path = candidate
+        if job.get("output_path") and absolute_path(job["output_path"], "output_path") == job_path:
+            raise ValueError("Output cannot overwrite job")
         result = inspect(job) if mode == "inspect" else render(job)
     except Exception as error:
         result = {"schema_version": SCHEMA_VERSION, "ok": False, "error": str(error), "warnings": []}

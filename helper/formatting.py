@@ -26,7 +26,9 @@ DATE_NOTATIONS = {
 
 _MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _EXIF_DT_RE = re.compile(
-    r"^(\d{4})[:\-/](\d{2})[:\-/](\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?"
+    r"(\d{4})[:\-/](\d{1,2})[:\-/](\d{1,2})"
+    r"(?:[T ]+(?:(오전|오후|AM|PM)\s*)?(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
+    r"\s*(AM|PM)?(?:Z|[+-]\d{2}:?\d{2})?)?", re.I,
 )
 
 
@@ -34,13 +36,16 @@ def format_date(raw_date: str, notation: str = "slash_datetime") -> str:
     text = (raw_date or "").strip()
     if not text or notation == "none":
         return ""
-    m = _EXIF_DT_RE.match(text)
+    m = _EXIF_DT_RE.fullmatch(text)
     if m:
         year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        hh = int(m.group(4) or 0)
-        mm = int(m.group(5) or 0)
-        ss = int(m.group(6) or 0)
-        has_time = m.group(4) is not None
+        hh, mm, ss = (int(m.group(i) or 0) for i in (5, 6, 7))
+        has_time = m.group(5) is not None
+        meridiem = (m.group(4) or m.group(8) or "").upper()
+        if meridiem:
+            if not 1 <= hh <= 12:
+                return text
+            hh = hh % 12 + (12 if meridiem in ("오후", "PM") else 0)
     else:
         try:
             dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -49,12 +54,12 @@ def format_date(raw_date: str, notation: str = "slash_datetime") -> str:
         except ValueError:
             return re.sub(r"^(\d{4}):(\d{2}):(\d{2})", r"\1/\2/\3", text)
 
-    if not 1 <= month <= 12:
-        return re.sub(r"^(\d{4}):(\d{2}):(\d{2})", r"\1/\2/\3", text)
+    try:
+        datetime(year, month, day, hh, mm, ss)
+    except ValueError:
+        return text
 
     hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
-    hm = f"{hh:02d}:{mm:02d}"
-    del hm
     if notation == "slash_datetime":
         return f"{year:04d}/{month:02d}/{day:02d} {hms}" if has_time else f"{year:04d}/{month:02d}/{day:02d}"
     if notation == "dash_datetime":
@@ -80,14 +85,17 @@ def format_date(raw_date: str, notation: str = "slash_datetime") -> str:
     if notation == "ja_date":
         return f"{year:04d}年{month:02d}月{day:02d}日"
     if notation == "en_date":
-        return f"{_MONTH_ABBR[month - 1]} {day:02d}, {year:04d}"
+        return f"{_MONTH_ABBR[month - 1]} {day}, {year:04d}"
     return f"{year:04d}/{month:02d}/{day:02d} {hms}" if has_time else f"{year:04d}/{month:02d}/{day:02d}"
 
 
 def canonical_brand(make: str, model: str) -> str:
     text = f"{make} {model}".upper()
-    if re.search(r"\bPENTAX\b", text):
+    resolved = logos.resolve_brand(make, model)
+    if resolved == "pentax":
         return "PENTAX"
+    if resolved == "sony-ericsson":
+        return "Sony Ericsson"
     if re.search(r"\bOM\s+DIGITAL\b|\bOM\s+SYSTEM\b", text):
         return "OM SYSTEM"
     for brand in (
@@ -96,7 +104,6 @@ def canonical_brand(make: str, model: str) -> str:
     ):
         if re.search(rf"\b{brand}\b", text):
             return brand
-    resolved = logos.resolve_brand(make, model)
     if resolved:
         catalog = {b["id"]: b["name"] for b in logos.list_brands_and_eras()}
         if resolved in catalog:
@@ -133,6 +140,8 @@ def resolve_display_values(
     override_lens = (job.get("override_lens") or "").strip()
 
     disp_make = override_make if override_make else brand
+    if job.get("layout_mode") == "reference" and not override_make and raw_make.upper() == brand.upper():
+        disp_make = raw_make
     disp_model = override_model if override_model else raw_model
     if not override_model and disp_model and disp_make and disp_model.upper().startswith(disp_make.upper() + " "):
         disp_model = disp_model[len(disp_make):].lstrip()
@@ -162,7 +171,8 @@ def resolve_display_values(
         chosen_focal = eq_raw
         if not chosen_focal and actual_raw:
             chosen_focal = actual_raw
-            warnings.append("35mm-equivalent focal length unavailable; using actual focal length")
+            if show_exposure:
+                warnings.append("35mm-equivalent focal length unavailable; using actual focal length")
     else:
         chosen_focal = actual_raw
 
@@ -193,6 +203,7 @@ def expand_templates(
     show_model: bool = True,
     show_lens: bool = True,
     show_exposure: bool = True,
+    omit_missing: bool = False,
 ) -> list[str]:
     hidden_tokens: set[str] = set()
     if not show_make:
@@ -205,6 +216,8 @@ def expand_templates(
         hidden_tokens.update({"iso", "focal", "focal35", "aperture", "shutter"})
 
     known_tokens = FIELDS | {"label", "era"}
+    if omit_missing:
+        hidden_tokens.update(key for key in known_tokens if values.get(key, "") in ("", "—"))
     if not hidden_tokens:
         # Preserve exact v0.1.0 token rendering when no section is hidden
         def replace_compat(match: re.Match[str]) -> str:
@@ -229,7 +242,7 @@ def expand_templates(
             elif tok == "aperture":
                 parts = re.sub(r"(?:[Ff]/?\s*)?\{aperture\}", "", parts)
             elif tok == "shutter":
-                parts = re.sub(r"\{shutter\}(?:\s*s)?", "", parts)
+                parts = re.sub(r"\{shutter\}(?:\s*s\b)?", "", parts)
             else:
                 parts = parts.replace("{" + tok + "}", "")
 

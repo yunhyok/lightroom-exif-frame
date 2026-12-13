@@ -97,6 +97,7 @@ class RenderTests(unittest.TestCase):
 
     def test_simple_has_all_side_margins_and_correct_metadata_offsets(self):
         self.job["theme"] = "simple"
+        self.job["layout_mode"] = "manual"
         with patch.object(renderer.metadata, "copy_metadata", wraps=renderer.metadata.copy_metadata) as copy:
             result = renderer.render(self.job)
         padding = round(384 * 1.7 / 100)
@@ -433,10 +434,10 @@ class RenderTests(unittest.TestCase):
         center_ink = any(is_ink(x, y) for y in range(band_h) for x in range(155, 215))
         self.assertFalse(center_ink, "Center band unexpectedly occupied instead of keeping dynamic right-aligned gap")
 
-        # Identify the vertical divider column on the right side (spans >= 70% of band height).
+        # At 384px wide the reference divider covers 13px of the 28px band.
         divider_cols = [
             x for x in range(250, band_w)
-            if sum(1 for y in range(band_h) if is_ink(x, y)) >= int(band_h * 0.65)
+            if sum(1 for y in range(band_h) if is_ink(x, y)) == 13
         ]
         self.assertTrue(divider_cols, "Expected vertical divider between logo and right camera label")
         after_div = max(divider_cols) + 2

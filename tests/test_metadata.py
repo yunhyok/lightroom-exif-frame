@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from helper.metadata import copy_metadata, read_display_metadata, run_exiftool
+from helper.metadata import _regions, copy_metadata, read_display_metadata, run_exiftool
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -29,6 +29,43 @@ def _tool(env: str, bundled: pathlib.Path, name: str) -> pathlib.Path | None:
 
 EXIFTOOL = _tool("EXIF_FRAME_EXIFTOOL", ROOT / "vendor" / "exiftool" / "exiftool.exe", "exiftool")
 MAGICK = _tool("EXIF_FRAME_MAGICK", ROOT / "vendor" / "imagemagick" / "magick.exe", "magick")
+
+
+class RegionGeometryTests(unittest.TestCase):
+    def test_crop_translates_centers_without_resizing_the_source(self) -> None:
+        area = {"X": 0.25, "Y": 0.5, "W": 0.1, "H": 0.2, "Unit": "normalized"}
+        tag = "XMP-mwg-rs:RegionInfo"
+        tags = {tag: {"AppliedToDimensions": {"W": 600, "H": 400, "Unit": "pixel"},
+                      "RegionList": [{"Area": area}]}}
+        mapped, warnings = _regions(tags, 400, 400, 600, 400, 0, 0, crop_box=(100, 0, 400, 400))
+        self.assertEqual(warnings, [])
+        result = mapped[tag]["RegionList"][0]["Area"]
+        self.assertAlmostEqual(result["X"], 50 / 400)
+        self.assertAlmostEqual(result["W"], 60 / 400)
+        self.assertAlmostEqual(result["Y"], 0.5)
+        self.assertAlmostEqual(result["H"], 0.2)
+        self.assertEqual(area["X"], 0.25)
+
+    def test_malformed_rectangles_are_not_copied(self) -> None:
+        for bad in ("NaN", "inf", "1e308", "not-a-number", "0", "-0.1"):
+            with self.subTest(bad=bad):
+                tags = {
+                    "XMP-mwg-rs:RegionInfo": {
+                        "AppliedToDimensions": {"W": 100, "H": 80, "Unit": "pixel"},
+                        "RegionList": [{"Area": {"Unit": "normalized", "X": 0.5, "Y": 0.4,
+                                                  "W": False if bad == "not-a-number" else float(bad),
+                                                  "H": 0.2}}],
+                    },
+                    "XMP-MP:RegionInfoMP": {"Regions": [{"Rectangle": "0.2,0.3," + bad + ",0.2"}]},
+                }
+                mapped, warnings = _regions(tags, 60, 60, 100, 80, 0, 0, crop_box=(20, 10, 60, 60))
+                self.assertEqual(mapped, {})
+                self.assertEqual(len(warnings), 2)
+
+    def test_invalid_crop_is_rejected(self) -> None:
+        for box in ((-1, 0, 60, 60), (20, 0, 0, 60), (41, 10, 60, 60), (0, 0, 61, 60)):
+            with self.subTest(box=box), self.assertRaises(ValueError):
+                _regions({}, 70, 70, 100, 80, 10, 10, crop_box=box)
 
 
 @unittest.skipUnless(EXIFTOOL and MAGICK, "ExifTool and ImageMagick are needed for metadata integration tests")
@@ -111,6 +148,57 @@ class MetadataTests(unittest.TestCase):
         self.assertAlmostEqual(rect[1], 0.3)
         self.assertAlmostEqual(rect[2], 1 / 3)
         self.assertAlmostEqual(rect[3], 0.4)
+
+    def test_crop_clips_both_region_schemas_and_removes_cropped_away_names(self) -> None:
+        # Both schemas refer to the same two rectangles on a 100 x 80 TIFF.
+        # The first spans (10, 0) to (40, 40), the second (84, 0) to (96, 40).
+        source = self.directory / "원본 %s.tif"
+        self.source.rename(source)
+        self._write(source, {
+            "XMP-dc:Description": "설명 유지",
+            "XMP-mwg-rs:RegionInfo": {
+                "AppliedToDimensions": {"W": 100, "H": 80, "Unit": "pixel"},
+                "RegionList": [
+                    {"Name": "남음", "Type": "Face",
+                     "Area": {"X": 0.25, "Y": 0.25, "W": 0.3, "H": 0.5, "Unit": "normalized"}},
+                    {"Name": "Outside", "Type": "Face",
+                     "Area": {"X": 0.90, "Y": 0.25, "W": 0.12, "H": 0.5, "Unit": "normalized"}},
+                ],
+            },
+            "XMP-MP:RegionInfoMP": {"Regions": [
+                {"PersonDisplayName": "남음", "Rectangle": "0.10,0,0.30,0.5"},
+                {"PersonDisplayName": "Outside", "Rectangle": "0.84,0,0.12,0.5"},
+            ]},
+        })
+        self.assertIn("Outside", str(self._read(source)))
+        for extension, box in (("jpg", (20, 10, 60, 60)), ("png", (40, 10, 40, 60))):
+            with self.subTest(extension=extension):
+                output = self.directory / f"crop.{extension}"
+                subprocess.run([str(MAGICK), "-size", "80x80", "xc:white", str(output)],
+                               check=True, capture_output=True)
+                warnings = copy_metadata(source, output, exiftool=EXIFTOOL, format=extension, width=80,
+                                         height=80, body_width=100, body_height=80, offset_x=8, offset_y=6,
+                                         crop_box=box)
+                self.assertEqual(warnings, [])
+                tags = self._read(output)
+                self.assertEqual(tags["XMP-dc:Description"], "설명 유지")
+                self.assertNotIn("Outside", str(tags))
+                self.assertNotIn(b"Outside", output.read_bytes())
+                if box[0] == 40:  # Touching the left crop edge leaves no visible area.
+                    self.assertFalse(any("RegionInfo" in key for key in tags))
+                    self.assertNotIn("남음", str(tags))
+                    continue
+                mwg = tags["XMP-mwg-rs:RegionInfo"]
+                self.assertEqual(mwg["AppliedToDimensions"], {"W": 80, "H": 80, "Unit": "pixel"})
+                self.assertEqual([r["Name"] for r in mwg["RegionList"]], ["남음"])
+                area = mwg["RegionList"][0]["Area"]
+                for key, value in zip(("X", "Y", "W", "H"), (18, 21, 20, 30)):
+                    self.assertAlmostEqual(area[key], value / 80)
+                mp = tags["XMP-MP:RegionInfoMP"]["Regions"]
+                self.assertEqual([r["PersonDisplayName"] for r in mp], ["남음"])
+                self.assertEqual(list(map(float, mp[0]["Rectangle"].split(","))),
+                                 [8 / 80, 6 / 80, 20 / 80, 30 / 80])
+        self.assertIn("Outside", str(self._read(source)))
 
     def test_literal_percent_source_path_copies_artist_and_caption(self) -> None:
         source = self.directory / "렌더 [16bit] & %.tif"

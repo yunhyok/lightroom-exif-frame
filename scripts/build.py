@@ -9,18 +9,18 @@ import importlib.metadata
 import ssl
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 
 
-def _copy_resvg_license(licenses: Path) -> None:
-    dist = importlib.metadata.distribution("resvg-py")
+def _copy_license(licenses: Path, package: str, filename: str) -> None:
+    dist = importlib.metadata.distribution(package)
     for rel in dist.files or ():
         if rel.name.upper().startswith("LICENSE"):
             src = Path(dist.locate_file(rel))
             if src.is_file():
-                shutil.copy2(src, licenses / "RESVG_PY.txt")
+                shutil.copy2(src, licenses / filename)
                 return
-    raise FileNotFoundError("resvg-py LICENSE file not found in distribution metadata")
+    raise FileNotFoundError(f"{package} LICENSE file not found in distribution metadata")
 
 
 def main():
@@ -38,10 +38,12 @@ def main():
         shutil.rmtree(binary)
     shutil.copytree(ROOT / "build/helper-dist/frame-helper", binary, dirs_exist_ok=True)
     shutil.copytree(ROOT / "helper/data", binary / "data", dirs_exist_ok=True)
-    shutil.copytree(ROOT / "helper/assets/logos", binary / "assets/logos", dirs_exist_ok=True)
+    for asset in ("logos", "fonts"):
+        shutil.copytree(ROOT / "helper/assets" / asset, binary / "assets" / asset, dirs_exist_ok=True)
     licenses = binary / "licenses"
     licenses.mkdir(exist_ok=True)
-    _copy_resvg_license(licenses)
+    _copy_license(licenses, "resvg-py", "RESVG_PY.txt")
+    _copy_license(licenses, "pillow", "PILLOW.txt")
     python_license = Path(sys.base_prefix) / "LICENSE.txt"
     if not python_license.is_file():
         python_license = Path(sys.base_prefix) / "LICENSE_PYTHON.txt"
@@ -71,7 +73,11 @@ def main():
     output.mkdir(exist_ok=True)
     archive = output / f"Lightroom-EXIF-Frame-{VERSION}-Windows-x64.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
-        for path in sorted(bundle.rglob("*")):
+        for name in ("Diagnostics.lua", "Export.lua", "Frame.lua", "Info.lua", "Json.lua", "Manager.lua",
+                     "LICENSE.txt", "THIRD_PARTY_NOTICES.md"):
+            path = bundle / name
+            zipped.write(path, path.relative_to(ROOT).as_posix())
+        for path in sorted(binary.rglob("*")):
             if path.is_file():
                 zipped.write(path, path.relative_to(ROOT).as_posix())
         for name in ("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):

@@ -119,6 +119,10 @@ local function sectionThemeLayout(f, p)
         synopsis = bind('ef_theme'),
         spacing = f:control_spacing(),
         popup(f, T('Theme (16)', '테마 (16종)'), 'ef_theme', Frame.themeItems(p)),
+        popup(f, T('Layout', '여백 방식'), 'ef_layoutMode', choices({
+            { T('EXIF Frame theme margins', 'EXIF Frame 테마별 여백'), 'reference' },
+            { T('Manual percentages', '직접 설정 (사진 너비의 %)'), 'manual' },
+        })),
         popup(f, T('Appearance', '색상 스타일'), 'ef_appearance', choices({
             { T('Auto (Theme Default)', '자동 (테마 기본)'), 'auto' },
             { T('Light', '밝게'), 'light' },
@@ -137,13 +141,34 @@ local function sectionThemeLayout(f, p)
             spacing = f:label_spacing(),
             f:static_text { title = T('Frame options', '프레임 옵션'), width_in_chars = 18 },
             f:checkbox { title = T('Fit without crop', '자르기 없이 여백 맞추기'), value = bind('ef_noCrop') },
-            f:checkbox { title = T('Overlay inside photo', '사진 내부에 프레임 배지'), value = bind('ef_paddingInside') },
-            f:checkbox { title = T('Compact HUD', '컴팩트 HUD'), value = bind('ef_compact') },
+            f:checkbox { title = T('Compact HUD', '컴팩트 HUD'), value = bind('ef_compact'), enabled = bind('ef_isMonitor') },
+            f:checkbox { title = T('Tip EXIF only', 'Tip 노출 정보만'), value = bind('ef_hideTipText'), enabled = bind('ef_isTip') },
         },
-        sliderNumber(f, T('Band height', '하단 띠 높이'), 'ef_bandPercent', 1, 40, 2, '% (1-40)', p),
-        sliderNumber(f, T('Padding', '외곽 여백'), 'ef_paddingPercent', 0, 20, 2, '% (0-20)', p),
+        popup(f, T('Text placement', '텍스트 배치'), 'ef_placement', choices({
+            { T('Theme default', '테마 기본값'), 'theme' },
+            { T('Inside photo', '사진 안쪽'), 'inside' },
+            { T('Outside photo', '사진 바깥쪽'), 'outside' },
+        }), bind('ef_canPlace')),
+        f:row {
+            spacing = f:label_spacing(),
+            f:static_text { title = T('Margins', '여백'), width_in_chars = 18 },
+            f:static_text { title = T('Top', '위') },
+            f:edit_field { value = bind('ef_marginTop'), width_in_chars = 5, enabled = bind('ef_canSetMargins') },
+            f:static_text { title = T('Bottom', '아래') },
+            f:edit_field { value = bind('ef_marginBottom'), width_in_chars = 5, enabled = bind('ef_canSetMargins') },
+            f:static_text { title = T('Left', '왼쪽') },
+            f:edit_field { value = bind('ef_marginLeft'), width_in_chars = 5, enabled = bind('ef_canSetMargins') },
+            f:static_text { title = T('Right', '오른쪽') },
+            f:edit_field { value = bind('ef_marginRight'), width_in_chars = 5, enabled = bind('ef_canSetMargins') },
+        },
+        note(f, T('Leave margins blank for the theme defaults. Values of 0–1536 scale with the output width (4096 units). Bottom includes the text band.',
+            '비워 두면 테마 기본값을 사용합니다. 출력 폭 4096을 기준으로 0~1536을 입력할 수 있습니다. 아래 여백은 글자 영역을 포함합니다.')),
+        sliderNumber(f, T('Band height', '하단 띠 높이'), 'ef_bandPercent', 1, 40, 2, '% (1-40)', p, bind('ef_canSetBand')),
+        sliderNumber(f, T('Padding', '외곽 여백'), 'ef_paddingPercent', 0, 20, 2, '% (0-20)', p, bind('ef_canSetPadding')),
         sliderNumber(f, T('Font size', '글꼴 크기'), 'ef_fontPercent', 0.2, 10, 2, '% (0.2-10)', p),
-        sliderNumber(f, T('Logo width', '로고 너비'), 'ef_logoPercent', 1, 50, 2, '% (1-50)', p),
+        sliderNumber(f, T('Logo width', '로고 너비'), 'ef_logoPercent', 1, 50, 2, '% (1-50)', p, bind('ef_hasLogo')),
+        f:checkbox { title = T('Use built-in theme fonts where supported (file below for other scripts)',
+            '테마 글꼴 사용 (한글 등은 아래 글꼴로 표시)'), value = bind('ef_themeFonts') },
         f:row {
             spacing = f:control_spacing(),
             f:static_text { title = T('Font file', '글꼴 파일'), width_in_chars = 18 },
@@ -179,6 +204,10 @@ local function sectionLogoCI(f, p)
         bind_to_object = p,
         synopsis = bind('ef_logoMode'),
         spacing = f:control_spacing(),
+        note(f, T('Strap shows the logo by default. Shot On (One Line) and Poster can add it below. Other themes have no logo slot.',
+            '스트랩은 기본으로 로고를 표시합니다. Shot On 한 줄과 포스터는 아래에서 추가할 수 있습니다. 다른 테마에는 로고 영역이 없습니다.')),
+        f:checkbox { title = T('Add a logo to Shot On (One Line) and Poster', 'Shot On 한 줄 및 포스터에 로고 추가'),
+            value = bind('ef_extraLogos') },
         popup(f, T('Logo CI mode', '로고 CI 모드'), 'ef_logoMode', choices({
             { T('Auto by Release Year CI', '출시연도 기반 시대별 CI 자동 선택'), 'auto_era' },
             { T('Auto (Latest CI Always)', '자동 감지 (항상 최신 CI)'), 'auto_latest' },
@@ -187,8 +216,8 @@ local function sectionLogoCI(f, p)
             { T('No Logo', '로고 표시 안 함'), 'none' },
         })),
         popup(f, T('Logo color style', '로고 색상 스타일'), 'ef_logoStyle', choices({
-            { T('Official Brand Colors', '공식 브랜드 CI 컬러'), 'brand' },
-            { T('Monochrome (Match Text)', '단색 모노크롬 (글자색 맞춤)'), 'mono' },
+            { T('Brand colors', '브랜드 색상'), 'brand' },
+            { T('Monochrome', '모노크롬'), 'mono' },
         })),
         popup(f, T('Manual brand', '수동 브랜드'), 'ef_manualBrand', Frame.brandItems(p, true), manualEnabled),
         popup(f, T('Manual CI era', '수동 CI 시대'), 'ef_manualEra', bind('ef_eraItems'), manualEnabled),
@@ -252,10 +281,13 @@ local function sectionMetadataTemplates(f, p)
             f:edit_field { value = bind('ef_label'), width_in_chars = 26, immediate = true },
             f:edit_field { value = bind('ef_divider'), width_in_chars = 6, immediate = true },
         },
+        note(f, T('Default slots use the theme layout. For custom text, use 1–2 for Custom, 1–4 for Strap and Tip, or 1–5 for Poster.',
+            '기본 문구는 테마별로 배치합니다. 직접 입력할 때는 사용자 지정 1~2, 스트랩·팁 1~4, 포스터 1~5를 사용하세요.')),
         field(f, T('Slot 1 (Upper L)', '영역 1 (좌상단)'), 'ef_template1'),
         field(f, T('Slot 2 (Lower L)', '영역 2 (좌하단)'), 'ef_template2'),
         field(f, T('Slot 3 (Upper R)', '영역 3 (우상단)'), 'ef_template3'),
         field(f, T('Slot 4 (Lower R)', '영역 4 (우하단)'), 'ef_template4'),
+        field(f, T('5 (Poster caption)', '영역 5 (포스터 설명)'), 'ef_template5', 40, bind('ef_isPoster')),
         f:row {
             spacing = f:control_spacing(),
             f:popup_menu { value = bind('ef_tokenTarget'), items = choices({
@@ -263,6 +295,7 @@ local function sectionMetadataTemplates(f, p)
                 { T('Slot 2', '영역 2'), 'ef_template2' },
                 { T('Slot 3', '영역 3'), 'ef_template3' },
                 { T('Slot 4', '영역 4'), 'ef_template4' },
+                { T('5 (Poster)', '영역 5 (포스터)'), 'ef_template5' },
             }) },
             f:popup_menu { value = bind('ef_token'), items = choices({
                 { '{iso}', '{iso}' }, { '{focal}', '{focal}' }, { '{focal35}', '{focal35}' },
@@ -316,6 +349,18 @@ function Export.startDialog(p)
     local function validate()
         p.ef_qualityEnabled = p.ef_format == 'jpg' or (p.ef_format == 'webp' and not p.ef_lossless)
         p.ef_manualEnabled = p.ef_logoMode == 'manual_era'
+        local theme = p.ef_theme
+        p.ef_isMonitor = theme == 'monitor'
+        p.ef_isPoster = theme == 'poster'
+        p.ef_isTip = theme == 'tip'
+        p.ef_hasLogo = p.ef_logoMode ~= 'none' and
+            (theme == 'strap' or (p.ef_extraLogos and (theme == 'shot_on_one_line' or theme == 'poster')))
+        p.ef_canPlace = theme == 'simple' or theme == 'one_line' or theme == 'two_line'
+            or theme == 'custom_one_line' or theme == 'custom_two_line' or theme == 'shot_on_two_line' or theme == 'monitor'
+        local adjustable = theme ~= 'none' and theme ~= 'cinemascope' and theme ~= 'poster' and theme ~= 'tip'
+        p.ef_canSetMargins = adjustable and p.ef_layoutMode == 'reference'
+        p.ef_canSetPadding = adjustable and p.ef_layoutMode == 'manual' and theme ~= 'film'
+        p.ef_canSetBand = p.ef_canSetPadding and theme ~= 'just_frame'
         p.LR_cantExportBecause = Frame.validate(p, false)
     end
     for _, fieldInfo in ipairs(Frame.fields) do
@@ -377,7 +422,7 @@ function Export.processRenderedPhotos(context, exportContext)
     local total = math.max(1, exportContext.exportSession:countRenditions())
     progress:setPortionComplete(0, total)
     local workDir = Frame.temporary(context)
-    local session = { chosenFolder = nil, applyAllCollision = nil, revealedPath = nil, warnings = {} }
+    local session = { sources = Frame.batchSources(exportContext.exportSession), warnings = {} }
     local completed, processed, canceledByDialog = 0, 0, false
 
     for _, rendition in exportContext:renditions { progressScope = renderProgress, stopIfCanceled = true } do
@@ -385,7 +430,10 @@ function Export.processRenderedPhotos(context, exportContext)
             progress:cancel(); renderProgress:cancel(); break
         end
         local rendered, path = rendition:waitForRender()
-        if rendered then
+        if rendered and Frame.isOriginal(path, nil, session) then
+            rendition:uploadFailed(T('Lightroom returned an original instead of a temporary TIFF.',
+                'Lightroom이 임시 TIFF 대신 원본 파일을 반환했습니다.'))
+        elseif rendered then
             if not progress:isCanceled() and not renderProgress:isCanceled() and not canceledByDialog then
                 progress:setCaption(T('Framing ', '프레임 합성 중: ') .. tostring(path))
                 LrTasks.yield()

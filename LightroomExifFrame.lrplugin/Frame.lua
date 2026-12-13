@@ -1,5 +1,6 @@
 local LrApplication = import 'LrApplication'
 local LrBinding = import 'LrBinding'
+local LrDate = import 'LrDate'
 local LrDialogs = import 'LrDialogs'
 local LrExportSession = import 'LrExportSession'
 local LrFileUtils = import 'LrFileUtils'
@@ -11,7 +12,7 @@ local LrTasks = import 'LrTasks'
 local LrView = import 'LrView'
 
 local Json = require 'Json'
-local Frame = {}
+local Frame = { version = '0.3.0' }
 local prefs = LrPrefs.prefsForPlugin()
 
 local DEFAULT_BRANDS = {
@@ -144,12 +145,15 @@ function Frame.brandItems(p, includeAuto)
 end
 
 function Frame.eraItemsForBrand(brandId, p)
-    local items = {{ title = T('(Latest / Auto)', '(최신 / 자동)', p), value = '' }}
+    local items = {
+        { title = T('(Auto by model)', '(기종으로 자동 선택)', p), value = '' },
+        { title = T('(Latest)', '(최신)', p), value = 'latest' },
+    }
     for _, b in ipairs(loadCatalog()) do
         if b.id == brandId then
             for _, e in ipairs(b.eras or {}) do
                 local lbl = isKorean(p) and (e.label_ko or e.label) or e.label
-                items[#items + 1] = { title = tostring(e.id) .. ' — ' .. tostring(lbl), value = e.id }
+                items[#items + 1] = { title = tostring(lbl), value = e.id }
             end
             break
         end
@@ -163,7 +167,7 @@ function Frame.themeItems(p)
         { title = T('Simple (Full Border + Centered)', '심플 (외곽 테두리 + 중앙 텍스트)', p), value = 'simple' },
         { title = T('One Line', '원 라인 (한 줄 정보)', p), value = 'one_line' },
         { title = T('Two Line', '투 라인 (두 줄 정보)', p), value = 'two_line' },
-        { title = T('Shot On (One Line + Logo)', 'Shot On (한 줄 + 로고)', p), value = 'shot_on_one_line' },
+        { title = T('Shot On (One Line)', 'Shot On (한 줄)', p), value = 'shot_on_one_line' },
         { title = T('Shot On (Two Line)', 'Shot On (두 줄)', p), value = 'shot_on_two_line' },
         { title = T('Film (Retro Data Back)', '필름 (레트로 데이터백)', p), value = 'film' },
         { title = T('Monitor (Camera LiveView HUD)', '모니터 (카메라 뷰파인더 HUD)', p), value = 'monitor' },
@@ -203,7 +207,7 @@ function Frame.dateNotationItems(p)
         { title = 'YYYY-MM-DD', value = 'dash_date' },
         { title = 'YYYY년 MM월 DD일', value = 'ko_date' },
         { title = 'YYYY年MM月DD日', value = 'ja_date' },
-        { title = 'MMM DD, YYYY', value = 'en_date' },
+        { title = 'MMM D, YYYY', value = 'en_date' },
         { title = T('Hide Date', '날짜 숨김', p), value = 'none' },
     }
 end
@@ -228,8 +232,18 @@ Frame.defaults = {
     ef_secondary = '#555555',
     ef_aspectRatio = 'free',
     ef_noCrop = false,
+    ef_layoutMode = 'reference',
+    ef_placement = 'theme',
+    ef_marginTop = '',
+    ef_marginBottom = '',
+    ef_marginLeft = '',
+    ef_marginRight = '',
+    -- Read v0.2 presets that explicitly requested an overlay.
     ef_paddingInside = false,
     ef_compact = false,
+    ef_themeFonts = true,
+    ef_extraLogos = false,
+    ef_hideTipText = false,
     ef_fontPath = defaultFont,
     ef_fontPercent = 1.65,
     ef_bandPercent = 7.3,
@@ -260,6 +274,7 @@ Frame.defaults = {
     ef_template2 = '{date}',
     ef_template3 = '{make} {model}',
     ef_template4 = '{lens}',
+    ef_template5 = '',
 }
 
 Frame.fields = {}
@@ -407,10 +422,30 @@ function Frame.validate(p, preview)
     end
     if not ({ jpg = true, png = true, webp = true })[p.ef_format]
         or not VALID_THEMES[p.ef_theme]
+        or not ({ reference = true, manual = true })[p.ef_layoutMode]
+        or not ({ theme = true, inside = true, outside = true })[p.ef_placement]
+        or not ({ auto_era = true, auto_latest = true, manual_era = true, text_only = true, none = true })[p.ef_logoMode]
+        or not ({ brand = true, mono = true })[p.ef_logoStyle]
+        or not ({ normal = true, italic = true })[p.ef_fontStyle]
+        or not ({ left = true, center = true, right = true })[p.ef_textAlign]
         or not ({ sRGB = true, AdobeRGB = true, ProPhotoRGB = true })[p.ef_colorSpace]
         or not ({ auto = true, light = true, dark = true, custom = true })[p.ef_appearance]
         or not ({ actual = true, equivalent = true, ratio = true })[p.ef_focalMode] then
         return T('Invalid saved format, theme, or color setting.', '저장된 형식·테마·색상 설정이 올바르지 않습니다.', p)
+    end
+    local function includes(items, selected)
+        for _, item in ipairs(items) do
+            if item.value == selected then return true end
+        end
+        return false
+    end
+    if not includes(Frame.dateNotationItems(p), p.ef_dateNotation)
+        or not includes(Frame.aspectRatioItems(p), p.ef_aspectRatio) then
+        return T('Check the date format and aspect ratio.', '날짜 표기 형식과 사진 비율을 확인해 주세요.', p)
+    end
+    if p.ef_logoMode == 'manual_era' and (not includes(Frame.brandItems(p, true), p.ef_manualBrand)
+        or not includes(Frame.eraItemsForBrand(p.ef_manualBrand, p), p.ef_manualEra)) then
+        return T('Check the brand and logo era.', '제조사와 로고 연대를 확인해 주세요.', p)
     end
     if p.ef_pngDepth ~= 8 and p.ef_pngDepth ~= 16 then
         return T('PNG depth must be 8 or 16.', 'PNG 비트 깊이는 8 또는 16이어야 합니다.', p)
@@ -427,6 +462,15 @@ function Frame.validate(p, preview)
             return T('Value out of range: ', '값 범위를 확인해 주세요: ', p) .. key .. ' (' .. range[1] .. '-' .. range[2] .. ')'
         end
     end
+    if p.ef_layoutMode == 'reference' then
+        for _, side in ipairs({ 'Top', 'Bottom', 'Left', 'Right' }) do
+            local value = p['ef_margin' .. side]
+            local n = tonumber(value)
+            if value ~= '' and (not n or n ~= n or n < 0 or n > 1536) then
+                return T('Leave margins blank or enter 0–1536.', '여백은 비워 두거나 0~1536을 입력해 주세요.', p)
+            end
+        end
+    end
     if p.ef_appearance == 'custom' then
         for _, key in ipairs({ 'ef_background', 'ef_text', 'ef_secondary' }) do
             if type(p[key]) ~= 'string' or not p[key]:match('^#%x%x%x%x%x%x$') then
@@ -439,7 +483,7 @@ function Frame.validate(p, preview)
         or (needFont and LrFileUtils.exists(p.ef_fontPath) ~= 'file') then
         return T('Choose an existing TTF/OTF font.', '존재하는 TTF/OTF 글꼴을 선택해 주세요.', p)
     end
-    for i = 1, 4 do
+    for i = 1, 5 do
         local template = p['ef_template' .. i]
         if type(template) ~= 'string' or #template > 2048 then
             return T('Templates must be short text strings.', '템플릿은 짧은 문자열이어야 합니다.', p)
@@ -494,6 +538,16 @@ end
 function Frame.displayMetadata(photo)
     local function raw(key) return read(photo, 'getRawMetadata', key) end
     local function formatted(key) return tostring(read(photo, 'getFormattedMetadata', key)) end
+    -- Formatted capture dates depend on the UI locale, including localized AM/PM.
+    -- Use the catalog timestamp and Lightroom's local timezone before formatting.
+    local timestamp = tonumber(raw('dateTimeOriginal'))
+    local captureDate
+    if timestamp then
+        local ok, value = LrTasks.pcall(function()
+            return LrDate.timeToUserFormat(timestamp, '%Y-%m-%d %H:%M:%S')
+        end)
+        if ok and type(value) == 'string' and value ~= '' then captureDate = value end
+    end
     local shutter = tonumber(raw('shutterSpeed'))
     local shutterText = ''
     if shutter and shutter > 0 then
@@ -514,7 +568,7 @@ function Frame.displayMetadata(photo)
         shutter = shutterText,
         focal = number(raw('focalLength')),
         focal35 = number(raw('focalLength35mm')),
-        date = formatted('dateTimeOriginal'),
+        date = captureDate or formatted('dateTimeOriginal'),
     }
 end
 
@@ -613,25 +667,42 @@ function Frame.buildOutputPath(p, destDir, renderedTiff, preview)
     return LrPathUtils.child(destDir, baseName .. '.' .. ext)
 end
 
-function Frame.resolveCollision(p, targetPath, sourcePath, session)
-    if LrFileUtils.exists(targetPath) == false then
-        return 'rename'
+local function availableSource(path)
+    return type(path) == 'string' and path ~= '' and LrPathUtils.isAbsolute(path)
+        and LrFileUtils.exists(path) == 'file'
+end
+
+-- Renaming a photo must not replace a different original selected for this export.
+function Frame.batchSources(exportSession)
+    local sources = {}
+    if exportSession.photosToExport then
+        for photo in exportSession:photosToExport() do
+            local path = read(photo, 'getRawMetadata', 'path')
+            if type(path) == 'string' and path ~= '' then sources[normalized(path)] = true end
+        end
     end
+    return sources
+end
+
+function Frame.isOriginal(path, sourcePath, session)
+    local target = normalized(path)
+    return target == normalized(sourcePath) or (session and session.sources and session.sources[target])
+end
+
+function Frame.resolveCollision(p, targetPath, sourcePath, session)
+    local existing = LrFileUtils.exists(targetPath)
+    if not existing then return 'rename' end
     local mode = p.ef_snap_collision or p.LR_collisionHandling or 'rename'
-    local isSource = type(sourcePath) == 'string' and sourcePath ~= '' and normalized(targetPath) == normalized(sourcePath)
+    local canOverwrite = existing == 'file' and availableSource(sourcePath)
+        and not Frame.isOriginal(targetPath, sourcePath, session)
     if mode == 'skip' then
         return 'skip'
     elseif mode == 'overwrite' then
-        if isSource then return 'rename' end
-        return 'overwrite'
+        return canOverwrite and 'overwrite' or 'rename'
     elseif mode == 'ask' then
-        local cached = session and session.applyAllCollision
-        if cached then
-            if cached == 'overwrite' and isSource then return 'rename' end
-            return cached
-        end
+        -- This dialog grants consent for one file only.
         local name = LrPathUtils.leafName(targetPath)
-        local otherVerb = not isSource and T('Overwrite', '덮어쓰기', p) or nil
+        local otherVerb = canOverwrite and T('Overwrite', '덮어쓰기', p) or nil
         local choice = LrDialogs.confirm(
             T('File already exists: ', '파일이 이미 존재합니다: ', p) .. name,
             T('Choose how to handle existing files for this export.', '기존 파일이 있을 때 처리 방법을 선택하세요.', p),
@@ -639,9 +710,7 @@ function Frame.resolveCollision(p, targetPath, sourcePath, session)
             T('Skip', '건너뛰기', p),
             otherVerb
         )
-        local resolved = choice == 'cancel' and 'skip' or (choice == 'other' and not isSource and 'overwrite' or 'rename')
-        if session then session.applyAllCollision = resolved end
-        return resolved
+        return choice == 'cancel' and 'skip' or (choice == 'other' and canOverwrite and 'overwrite' or 'rename')
     end
     return 'rename'
 end
@@ -671,6 +740,17 @@ function Frame.run(p, photo, input, dir, preview, explicitOutput, collisionMode)
     local resultPath = LrPathUtils.child(dir, 'result.json')
     local jobPath = LrPathUtils.child(dir, 'job.json')
     local colors = buildColors(p)
+    local margins = {}
+    if p.ef_layoutMode == 'reference' then
+        for _, side in ipairs({ 'Top', 'Bottom', 'Left', 'Right' }) do
+            margins[side:lower()] = tonumber(p['ef_margin' .. side])
+        end
+    end
+    local inside = p.ef_placement == 'inside'
+    if p.ef_placement == 'theme' then
+        inside = p.ef_paddingInside == true or
+            (p.ef_layoutMode == 'reference' and p.ef_theme:match('^custom_') ~= nil)
+    end
     local job = {
         schema_version = 1,
         input_path = input,
@@ -692,7 +772,12 @@ function Frame.run(p, photo, input, dir, preview, explicitOutput, collisionMode)
         secondary_color = colors[3],
         aspect_ratio = p.ef_aspectRatio,
         no_crop = p.ef_noCrop == true,
-        padding_inside = p.ef_paddingInside == true,
+        layout_mode = p.ef_layoutMode,
+        margins = margins,
+        padding_inside = inside,
+        theme_fonts = p.ef_themeFonts == true,
+        extra_logos = p.ef_extraLogos == true,
+        hide_tip_text = p.ef_hideTipText == true,
         compact = p.ef_compact == true,
         font_path = p.ef_fontPath,
         font_percent = tonumber(p.ef_fontPercent),
@@ -705,8 +790,8 @@ function Frame.run(p, photo, input, dir, preview, explicitOutput, collisionMode)
         shadow_size = tonumber(p.ef_shadowSize),
         logo_mode = p.ef_logoMode,
         logo_style = p.ef_logoStyle,
-        manual_brand = p.ef_manualBrand,
-        manual_era = p.ef_manualEra,
+        manual_brand = p.ef_logoMode == 'manual_era' and p.ef_manualBrand or '',
+        manual_era = p.ef_logoMode == 'manual_era' and p.ef_manualEra or '',
         focal_mode = p.ef_focalMode,
         crop_factor = tonumber(p.ef_cropFactor),
         date_notation = p.ef_dateNotation,
@@ -722,18 +807,26 @@ function Frame.run(p, photo, input, dir, preview, explicitOutput, collisionMode)
         divider = p.ef_divider,
         collision_mode = collisionMode or 'rename',
         templates = { p.ef_template1, p.ef_template2, p.ef_template3, p.ef_template4 },
+        poster_caption = p.ef_template5,
         metadata = Frame.displayMetadata(photo),
         logos = copyLogosTable(),
     }
-    if job.source_path == '' or LrFileUtils.exists(job.source_path) ~= 'file'
-        or (normalized(job.source_path) == normalized(output) and job.collision_mode == 'overwrite') then
-        job.source_path = nil
+    if not availableSource(job.source_path) then job.source_path = nil end
+    -- Keep genuine source_path available to the helper for its own canonical
+    -- path checks. A Smart Preview may have no accessible original.
+    if job.collision_mode == 'overwrite'
+        and (not job.source_path or Frame.isOriginal(output, job.source_path)) then
+        job.collision_mode = 'rename'
     end
 
     local file, message = io.open(jobPath, 'wb'); assert(file, message)
     local ok, writeMessage = file:write(Json.encode(job)); local closed, closeMessage = file:close()
     assert(ok and closed, writeMessage or closeMessage or 'Cannot write helper job')
 
+    if LrFileUtils.exists(resultPath) == 'file' then
+        LrFileUtils.delete(resultPath)
+        assert(not LrFileUtils.exists(resultPath), 'Cannot clear previous helper result')
+    end
     local status = LrTasks.execute(Frame.command(Frame.helperPath(), jobPath, '--job'))
     assert(LrFileUtils.exists(resultPath) == 'file',
         T('Helper returned no result file (exit ', '헬퍼 결과 파일이 없습니다 (종료 코드 ', p) .. tostring(status) .. ').')
@@ -752,14 +845,19 @@ end
 
 local function formatBrandSummary(info, p)
     if type(info) ~= 'table' then return '' end
-    local brand = tostring(info.brand_name or '')
-    if brand == '' then
+    if info.logo_source == 'none' then
+        return T('Logo disabled.', '로고 표시 안 함', p)
+    end
+    if type(info.brand_name) ~= 'string' or info.brand_name == '' then
         return T('No camera manufacturer detected.', '카메라 제조사를 감지하지 못했습니다.', p)
     end
     local era = isKorean(p) and (info.era_label_ko or info.era_label) or info.era_label
-    local yearStr = info.detected_year and (' · ' .. tostring(info.detected_year)) or ''
-    local srcStr = info.logo_source and (' [' .. tostring(info.logo_source) .. ']') or ''
-    return brand .. ' · ' .. tostring(era or '') .. yearStr .. srcStr
+    local parts = { info.brand_name }
+    if type(era) == 'string' and era ~= '' then parts[#parts + 1] = era end
+    -- JSON null decodes to a truthy table, not Lua nil.
+    if type(info.detected_year) == 'number' then parts[#parts + 1] = tostring(info.detected_year) end
+    local srcStr = type(info.logo_source) == 'string' and info.logo_source ~= '' and (' [' .. info.logo_source .. ']') or ''
+    return table.concat(parts, ' · ') .. srcStr
 end
 
 function Frame.inspectBrand(p, photo)
@@ -793,8 +891,8 @@ function Frame.inspectBrand(p, photo)
                 secondary_color = colors[3],
                 logo_mode = p.ef_logoMode,
                 logo_style = p.ef_logoStyle,
-                manual_brand = p.ef_manualBrand,
-                manual_era = p.ef_manualEra,
+                manual_brand = p.ef_logoMode == 'manual_era' and p.ef_manualBrand or '',
+                manual_era = p.ef_logoMode == 'manual_era' and p.ef_manualEra or '',
                 metadata = Frame.displayMetadata(target),
                 logos = copyLogosTable(),
             }
@@ -842,6 +940,11 @@ function Frame.exportRendition(p, rendition, renderedTiff, workDir, session)
         local catalog = LrApplication.activeCatalog()
         local stackOriginal = p.ef_snap_stack
         if stackOriginal == nil then stackOriginal = p.LR_reimport_stackWithOriginal end
+        -- SDK Guide, Export Location: stacking only applies beside the original.
+        local useSubfolder = p.ef_snap_useSubfolder
+        if useSubfolder == nil then useSubfolder = p.LR_export_useSubfolder end
+        stackOriginal = stackOriginal and (p.ef_snap_destType or p.LR_export_destinationType) == 'sourceFolder'
+            and not useSubfolder and normalized(LrPathUtils.parent(result.output_path)) == normalized(LrPathUtils.parent(sourcePath))
         local stackPos = p.ef_snap_stackPos or p.LR_reimport_stackWithOriginal_position or 'below'
         local okAdd, addErr = LrTasks.pcall(function()
             catalog:withWriteAccessDo(T('Add EXIF Frame Photo', 'EXIF Frame 사진 카탈로그 추가', p), function()
@@ -935,7 +1038,10 @@ function Frame.browse(p, key, kind)
         allowsMultipleSelection = false,
         fileTypes = kind == 'font' and { 'ttf', 'otf', 'ttc' } or nil,
     }
-    if paths and paths[1] then p[key] = paths[1] end
+    if paths and paths[1] then
+        p[key] = paths[1]
+        if key == 'ef_fontPath' then p.ef_themeFonts = false end
+    end
 end
 
 function Frame.registerLogo(p)
@@ -971,22 +1077,45 @@ end
 
 function Frame.diagnostics()
     local brands = Frame.brands()
+    local found, expected, missing = 0, 0, {}
+    for _, b in ipairs(brands) do
+        for _, e in ipairs(b.eras) do
+            local name = b.id .. '/' .. e.id .. '.svg'
+            local path = joinPath(_PLUGIN.path, 'bin', 'assets', 'logos', b.id, e.id .. '.svg')
+            expected = expected + 1
+            if LrFileUtils.exists(path) == 'file' then
+                found = found + 1
+            elseif #missing < 5 then
+                missing[#missing + 1] = name
+            end
+        end
+    end
     local customCount = 0
     for _, v in pairs(prefs.officialLogos or {}) do
         if type(v) == 'string' and v ~= '' then customCount = customCount + 1 end
     end
     local lines = {
-        'Lightroom EXIF Frame 0.2.2',
+        'Lightroom EXIF Frame ' .. Frame.version,
         'Windows: ' .. tostring(WIN_ENV),
         T('Plug-in: ', '플러그인: ') .. _PLUGIN.path,
         'Built-in CI Brands: ' .. tostring(#brands),
+        'SVG files: ' .. tostring(found) .. '/' .. tostring(expected),
         'Custom Logo Overrides: ' .. tostring(customCount),
     }
+    if #missing > 0 then
+        lines[#lines+1] = '[MISSING] ' .. table.concat(missing, ', ')
+    end
     for _, parts in ipairs({
         { 'bin', 'frame-helper.exe' },
         { 'bin', 'imagemagick', 'magick.exe' },
         { 'bin', 'exiftool', 'exiftool.exe' },
         { 'bin', 'data', 'brands.json' },
+        { 'bin', 'data', 'cameras.json' },
+        { 'bin', 'assets', 'fonts', 'Barlow-Light.ttf' },
+        { 'bin', 'assets', 'fonts', 'Barlow-ExtraLight.ttf' },
+        { 'bin', 'assets', 'fonts', 'Barlow-Medium.ttf' },
+        { 'bin', 'assets', 'fonts', 'Barlow-Bold.ttf' },
+        { 'bin', 'assets', 'fonts', 'DSEG14Classic-Regular.ttf' },
     }) do
         local path = joinPath(_PLUGIN.path, unpack(parts))
         lines[#lines + 1] = (LrFileUtils.exists(path) == 'file' and '[OK] ' or '[MISSING] ') .. table.concat(parts, '/')

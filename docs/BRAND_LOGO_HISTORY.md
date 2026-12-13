@@ -1,14 +1,14 @@
 # Camera, Smartphone, Action Camera & Drone Brand CI / Logo History Reference
 
-본 문서는 `Lightroom EXIF Frame`의 **제조사별 공식 CI/로고 변천사 및 출시 연도 기반 매핑 엔진**(`helper/data/brands.json`, `helper/data/cameras.json`)의 설계 근거를 정리한 기술 레퍼런스입니다.
+이 문서는 [브랜드 목록](../helper/data/brands.json)과 [기종별 연도](../helper/data/cameras.json)에 기록한 로고 선택 기준을 설명합니다. 연도 경계와 색상은 플러그인에서 사용하는 값입니다. 일부 도안은 기존 로고를 재구성했으며 제조사별 역사적 원본과 동일하다고 보증할 수 없습니다.
 
 ## 1. 핵심 설계 원칙
 
-1. **Pure Vector Geometry (시스템 폰트·래스터 미사용)**: 모든 내장 CI 로고는 공식 브랜드 벡터 마크 원형(`scripts/logo_sources.json` · `scripts/fetch_official_logos.py`)을 기반으로 `<text>`/`<image>` 없는 순수 기하학 SVG 경로(`<path>`, `<rect>`, `<circle>`, `<ellipse>`, `<polygon>`)로 정규화하고 알파 바운딩 박스 기준 `viewBox` 크롭을 적용하여 OS/폰트 의존 없이 임의 해상도에서 선명하게 렌더링한다.
-2. **Release Year vs Capture Year**: 로고 시대는 **촬영 일시(`DateTimeOriginal`)가 아니라 카메라/스마트폰 기종의 출시·생산 연도**를 기준으로 판정한다. (예: 2012년 출시 Galaxy S3로 2025년에 촬영했더라도 2012년형 Blue Oval CI 사용).
-3. **Unknown Model Fallback**: 데이터베이스와 코드 규칙에서 출시 연도를 판정할 수 없는 미등록·신형 기종은 **반드시 해당 브랜드의 최신 CI**를 사용한다. (`DateTimeOriginal`은 출시 연도 폴백으로 사용하지 않는다.)
-4. **Make / Model 교차 판정 규칙**:
-   - `RICOH IMAGING COMPANY, LTD.` + `Model` 내 `PENTAX` → `pentax`
+1. [출처 목록](../scripts/logo_sources.json)에는 출처 SVG를 가공한 도안 72개, 파생 도안 13개, 기존 도안을 유지한 8개가 있습니다. 93개 파일은 모두 외부 글꼴이나 사진이 필요 없는 벡터 도안입니다. [실제 출력 비교표](VALIDATION_0.3.0.md)에서 배경별 결과를 볼 수 있습니다.
+2. 기종 데이터의 연도와 지정된 예외를 우선 사용합니다. 일부 미등록 기종은 모델명 규칙으로 연도를 추정합니다. 촬영 일시는 연도 판정에 쓰지 않습니다.
+3. 연도를 모르면 인식한 브랜드의 최신 도안을 사용합니다. 제조사 정보만 있고 브랜드를 식별할 수 없을 때는 제조사명을 표시합니다.
+4. 제조사와 기종을 함께 확인합니다.
+   - `RICOH IMAGING COMPANY, LTD.` + `Model` 내 `PENTAX` 또는 등록된 펜탁스 기종명(`K-3 Mark III`, `Q7` 등) → `pentax`
    - `RICOH` + `Model` 내 `THETA` → `ricoh-theta`
    - `JK Imaging, Ltd.` → `kodak`
    - `Arashi Vision` → `insta360`
@@ -24,7 +24,7 @@
 
 ## 2. 전통 디지털 카메라 · 미러리스 · DSLR · 중형 · 시네마 브랜드
 
-| Brand ID | 시대 (Start–End) | 주요 조형 및 타이포그래피 특징 | 공식 대표 HEX | 대표 EXIF 기종 / 경계 참고 |
+| Brand ID | 시대 (Start–End) | 주요 조형 및 타이포그래피 특징 | 표시 색상 HEX | 대표 EXIF 기종 / 경계 참고 |
 |---|---|---|---|---|
 | `canon` | `1935` (1935–1955)<br>`1956` (1956–현재) | 1935 초기 세리프성 혼재 훅 `C` / 1956 정통 안쪽 훅 `C` 굵은 레드 워드마크 | `#CC0000` | 디지털 전 시대(PowerShot, EOS D30–R5 II) `1956` 동일 워드마크 |
 | `nikon` | `1968` (1968–1987)<br>`1988` (1988–2002)<br>`2003` (2003–현재) | 1968 카메쿠라 트랙 타원 / 1988 굵은 이탤릭 블랙 / 2003 노란 사각 대각 광선 + 이탤릭 | `#FFE100`, `#000000` | **2003.04.01 전환**: D1(1999)·D100(2002)=1988, D2H(2003)·D70(2004)~Z9=2003 |
@@ -51,7 +51,7 @@
 
 ## 3. 스마트폰 · 액션캠 · 360 카메라 · 드론 브랜드
 
-| Brand ID | 시대 (Start–End) | 주요 조형 특징 | 공식 대표 HEX | EXIF `Make`/`Model` 패턴 |
+| Brand ID | 시대 (Start–End) | 주요 조형 특징 | 표시 색상 HEX | EXIF `Make`/`Model` 패턴 |
 |---|---|---|---|---|
 | `apple` | `1977` (1977–1998)<br>`2007` (2007–2012)<br>`2013` (2013–현재) | 6색 무지개 사과 / 크롬 입체 광택 사과 / 플랫 미니멀 사과 | `#A3AAAE`, `#000000` | `Apple` + 마케팅명(`iPhone 4S`, `iPhone 16 Pro`, `iPhone Air`) |
 | `google` | `2010` (2010–2015)<br>`2015` (2015–현재) | Catull 세리프 4색 `Google` / Product Sans 4색 `G` + `Google` | `#4285F4`, `#EA4335`, `#FBBC05`, `#34A853` | Nexus 4–6=2010 (`LGE`/`Motorola`), Nexus 5X/6P·Pixel 1–11=2015 |

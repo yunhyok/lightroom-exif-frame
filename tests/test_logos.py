@@ -1,11 +1,14 @@
 """Tests for brand/era catalog integrity, release-year CI detection, and pure-vector SVG rasterization."""
 from __future__ import annotations
 
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+
+from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "helper"))
@@ -57,7 +60,34 @@ class LogoTests(unittest.TestCase):
         self.assertEqual(len(seen_svgs), 93)
         self.assertGreaterEqual(total_models, 1100)
 
+    def test_all_catalog_models_resolve_with_and_without_make(self):
+        entries = json.loads((DATA / "cameras.json").read_text(encoding="utf-8"))["brands"]
+        names = {b["id"]: b["name"] for b in logos.list_brands_and_eras()}
+        for brand, models in entries.items():
+            for model in models:
+                for make in (names[brand], ""):
+                    info = logos.resolve_logo(make, model["model"])
+                    self.assertEqual((info.brand_id, info.detected_year, info.year_source, info.logo_source),
+                                     (brand, model["year"], "database", "builtin_svg"), (make, model))
+                    if model.get("era_override"):
+                        self.assertEqual(info.era_id, model["era_override"], model)
+
+    def test_models_without_maker_prefix(self):
+        for model, brand, year in (("K-3 Mark III", "pentax", 2021), ("Q7", "pentax", 2013),
+                                   ("GR IIIx", "ricoh", 2021)):
+            info = logos.resolve_logo("RICOH IMAGING COMPANY, LTD.", model)
+            self.assertEqual((info.brand_id, info.detected_year), (brand, year))
+        self.assertEqual(logos.resolve_logo("Canon", "EOS R5").detected_year, 2020)
+        self.assertEqual(logos.resolve_logo("Nikon", "D100").era_id, "1988")
+        self.assertEqual(logos.resolve_logo("Sony", "ILCE-7M4", logo_mode="text_only",
+                                            manual_brand="canon").brand_id, "sony-alpha")
+        with self.assertRaisesRegex(ValueError, "era"):
+            logos.resolve_logo("Canon", "EOS R5", logo_mode="manual_era", manual_brand="canon", manual_era="2003")
+
     def test_brand_disambiguation(self):
+        for brand in json.loads((DATA / "brands.json").read_text(encoding="utf-8"))["brands"]:
+            for alias in (brand["id"], brand["name"], *brand.get("aliases", [])):
+                self.assertEqual(logos.resolve_brand(alias, ""), brand["id"], alias)
         cases = [
             (("RICOH IMAGING COMPANY, LTD.", "PENTAX K-3 Mark III"), "pentax"),
             (("RICOH", "GR IIIx"), "ricoh"),
@@ -157,6 +187,14 @@ class LogoTests(unittest.TestCase):
                         )
                         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"), f"Invalid PNG for {era['svg']}")
                         self.assertGreater(len(png), 150, f"Empty PNG for {era['svg']}")
+                        with Image.open(BytesIO(png)) as image:
+                            bg = Image.new("RGBA", image.size, "#171717" if is_dark else "#ffffff")
+                            applied = Image.alpha_composite(bg, image.convert("RGBA"))
+                            diff = ImageChops.difference(bg.convert("L"), applied.convert("L"))
+                            # A valid PNG can still contain an invisible or nearly blank badge.
+                            visible = sum(diff.histogram()[45:])
+                            self.assertGreater(visible, 0.08 * image.width * image.height,
+                                               (era["svg"], style, is_dark))
                         count += 1
         self.assertEqual(count, 93 * 4)
 

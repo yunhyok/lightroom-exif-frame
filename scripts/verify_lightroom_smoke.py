@@ -198,9 +198,14 @@ def verify(evidence_path, magick, exiftool):
             item["icc_sha256"] = hashlib.sha256(source_icc).hexdigest()
             settings = row.get("export_settings", {})
             is_simple = settings.get("ef_theme") == "simple"
-            offset = max(0, round(body["width"] * float(settings.get("ef_paddingPercent", 1.7)) / 100)) if is_simple else 0
-            band = max(1, round(body["width"] * float(settings.get("ef_bandPercent", 7.3)) / 100))
-            expected_size = (body["width"] + 2 * offset, body["height"] + band + 2 * offset)
+            if settings.get("ef_layoutMode") == "reference":
+                scale = body["width"] / (3896 if is_simple else 4096)
+                offset = round(100 * scale) if is_simple else 0
+                footer = round((400 if is_simple else 300) * scale)
+            else:
+                offset = max(0, round(body["width"] * float(settings.get("ef_paddingPercent", 1.7)) / 100)) if is_simple else 0
+                footer = offset + max(1, round(body["width"] * float(settings.get("ef_bandPercent", 7.3)) / 100))
+            expected_size = (body["width"] + 2 * offset, body["height"] + footer + offset)
             check((final["width"], final["height"]) == expected_size, "frame dimensions", {"actual": [final["width"], final["height"]], "expected": expected_size})
             check((helper.get("width"), helper.get("height")) == expected_size, "helper dimensions agree with files")
             item["body_offset"] = [offset, offset]
@@ -385,6 +390,8 @@ def replay_evidence(evidence_path):
         job["result_path"] = str(folder / ("result-replay-" + token + ".json"))
         # Preserve the native Lightroom request from the original run; never infer privacy from keywords or captions.
         job["remove_person_info"] = row.get("export_settings", {}).get("LR_removeFaceMetadata") is True
+        job.setdefault("layout_mode", row.get("export_settings", {}).get("ef_layoutMode", "manual"))
+        job["collision_mode"] = "rename"
         job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         completed = subprocess.run([str(helper), "--job", str(job_path)], env=environment, shell=False,
                                    capture_output=True, timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
