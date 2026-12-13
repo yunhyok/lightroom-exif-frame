@@ -87,13 +87,32 @@ class RenderTests(unittest.TestCase):
 
     def test_none_and_numbered_output_are_atomic_no_overwrite(self):
         self.job["theme"] = "none"
+        # Exercise a real alias even when NTFS short-name creation is disabled.
+        (self.folder / "sub").mkdir()
+        alias = self.folder / "sub" / ".."
+        self.job["output_path"] = str(alias / "완성.png")
         first = Path(renderer.render(self.job)["output_path"])
         before = first.read_bytes()
         second = Path(renderer.render(self.job)["output_path"])
+        self.assertEqual(first, alias / "완성.png")
+        self.assertEqual(second, alias / "완성_1.png")
         self.assertNotEqual(first, second)
         self.assertEqual(first.read_bytes(), before)
         self.assertEqual(self.raw(first), self.pixels)
         self.assertEqual(self.raw(second), self.pixels)
+
+    def test_destination_redirection_is_rejected_before_publish(self):
+        # Simulate an existing file link without requiring elevated Windows
+        # symlink privileges. The file and its parent resolve independently.
+        original = Path.resolve
+        redirected = self.folder / "another" / "redirected.png"
+        for key in ("output_path", "result_path"):
+            dest = Path(self.job[key])
+            def resolve(path, *args, **kwargs):
+                return redirected if path == dest else original(path, *args, **kwargs)
+            with patch.object(Path, "resolve", resolve), self.assertRaisesRegex(ValueError, "cannot redirect"):
+                renderer.validate(self.job)
+            self.assertFalse(dest.exists())
 
     def test_simple_has_all_side_margins_and_correct_metadata_offsets(self):
         self.job["theme"] = "simple"

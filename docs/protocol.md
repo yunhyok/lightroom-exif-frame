@@ -93,5 +93,6 @@ On failure (`exit 1`):
 
 - All paths must be absolute strings without NUL characters; `result_path` cannot collide with `job_path`, `input_path`, `source_path`, `output_path`, `font_path`, or user `logos`.
 - `publish()` never overwrites `source_path` even if `collision_mode == "overwrite"`.
+- The helper resolves destination directories for file operations. It rejects redirected output and result files. The response keeps the caller's directory spelling and the actual published leaf name so an NTFS short directory name can pass Lua's destination check.
 - In `"rename"` mode, outputs allocate unique `_1`, `_2`, ... suffixes atomically without overwrite.
 - Bundled `helper/data/` and `helper/assets/logos/` contain only pure-vector SVGs (`<text>` forbidden) and offline JSON catalogs; `resvg_py` renders SVGs with `skip_system_fonts=True` for built-in logos.

@@ -60,7 +60,9 @@
 
 ## 자동 검사와 재현
 
-Windows x64, CPython 3.12.12, ImageMagick 7.1.2-32 Q16, ExifTool 13.59에서 빌드 후 **75개 테스트**가 통과했습니다. [Lua 설정과 일괄 내보내기](../tests/test_lua.py), [메타데이터와 얼굴 영역](../tests/test_metadata.py), [형식과 픽셀](../tests/test_render.py), [로고](../tests/test_logos.py), [테마](../tests/test_themes.py), [배포 실행 파일](../tests/test_package.py)을 포함합니다.
+Windows x64, CPython 3.12.12, ImageMagick 7.1.2-32 Q16, ExifTool 13.59에서 빌드 후 **76개 테스트**가 통과했습니다. [Lua 설정과 일괄 내보내기](../tests/test_lua.py), [메타데이터와 얼굴 영역](../tests/test_metadata.py), [형식과 픽셀](../tests/test_render.py), [로고](../tests/test_logos.py), [테마](../tests/test_themes.py), [배포 실행 파일](../tests/test_package.py)을 포함합니다.
+
+Windows의 8.3 짧은 임시 폴더 이름을 사용하면 프로그램이 돌려준 긴 경로를 Lua에서 다른 저장 위치로 판단하는 오류를 재현했습니다. 파일 작업에는 실제 경로를 쓰고, 같은 파일인지 확인한 뒤 Lua 응답에는 요청한 폴더 표기를 유지하도록 수정했습니다. 저장 위치가 같은 폴더인지 확인하는 Lua 검사는 유지했습니다.
 
 ```powershell
 python scripts/build.py

@@ -91,6 +91,10 @@ class PackageSmokeTests(unittest.TestCase):
         self.addCleanup(fixture.tearDown)
         shutil.copyfile(self.input, fixture.input)
         fixture.lua.globals().FONT_PATH = self.font.as_posix()
+        # Reproduce a non-canonical spelling in both the export and the
+        # preview, as with a Windows short-name TEMP directory on the runner.
+        fixture.lua.globals().OUTPUT_PATH = (fixture.output / ".." / "output").as_posix()
+        fixture.lua.globals().TEST_PATH = (fixture.output / "..").as_posix()
         jobs = []
 
         def run_helper(command):

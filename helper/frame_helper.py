@@ -56,7 +56,13 @@ def absolute_path(value: object, name: str, *, exists: bool = False) -> Path:
     path = Path(value)
     if not path.is_absolute():
         raise ValueError(f"{name} must be an absolute path")
-    path = path.resolve()
+    resolved = path.resolve()
+    # Resolve directory aliases (notably 8.3 TEMP names), but never follow a
+    # destination file link to overwrite something other than the chosen file.
+    if name in {"output_path", "result_path"}:
+        if path.is_symlink() or resolved.parent != path.parent.resolve():
+            raise ValueError(f"{name} cannot redirect to another file or directory")
+    path = resolved
     if exists and not path.is_file():
         raise ValueError(f"{name} does not exist: {path}")
     return path
@@ -549,10 +555,15 @@ def render(raw_job: dict[str, Any]) -> dict[str, Any]:
             source_path=job.get("source_path"),
         )
 
+    # Lua checks the directory spelling it passed in. Retain it for the
+    # response only, after validating the actual (possibly numbered) output.
+    reported = Path(raw_job["output_path"]).with_name(output.name)
+    if reported.resolve(strict=True) != output:
+        raise ValueError("Published file does not match the requested output directory")
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
-        "output_path": str(output),
+        "output_path": str(reported),
         "width": final_width,
         "height": final_height,
         "warnings": warnings,
